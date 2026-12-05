@@ -1,0 +1,30 @@
+name: Repository Hygiene & CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Secret & Hygiene Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for forbidden private keys or env files
+        run: |
+          if git ls-files | grep -E '(\.env(\.|$)|\.pem$|\.key$|\.p12$)'; then
+            echo "ERROR: Forbidden secret or env file tracked in git."
+            exit 1
+          fi
+
+      - name: Check for private key headers
+        run: |
+          if git grep -nE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Private key material detected."
+            exit 1
+          fi

@@ -1,0 +1,37 @@
+# Environment & Secrets (NEVER commit to a public repo)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.crt
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Ephemeral Worker Git Workspaces & Eval Artifacts
+tmp/
+scratch/
+worktrees/
+.pgdata/
+pgdata/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
