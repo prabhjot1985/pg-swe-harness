@@ -28,3 +28,31 @@ jobs:
             echo "ERROR: Private key material detected."
             exit 1
           fi
+
+  test:
+    name: Lint & Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: harness
+          POSTGRES_PASSWORD: harness
+          POSTGRES_DB: harness_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U harness"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      HARNESS_TEST_DATABASE_URL: postgresql://harness:harness@localhost:5432/harness_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: ruff check harness tests
+      - run: pytest -q

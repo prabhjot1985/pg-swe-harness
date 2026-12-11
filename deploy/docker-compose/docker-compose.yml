@@ -1,0 +1,61 @@
+# Local stack: Postgres + pgvector, migrations, API and one worker.
+#   cp deploy/docker-compose/env.example deploy/docker-compose/.env
+#   docker compose -f deploy/docker-compose/docker-compose.yml up --build
+name: pg-swe-harness
+
+x-harness-env: &harness-env
+  HARNESS_DATABASE_URL: postgresql://harness:harness@postgres:5432/harness
+  HARNESS_WEBHOOK_SECRET: ${HARNESS_WEBHOOK_SECRET:?set HARNESS_WEBHOOK_SECRET in .env}
+  HARNESS_ADMIN_TOKEN: ${HARNESS_ADMIN_TOKEN:?set HARNESS_ADMIN_TOKEN in .env}
+  HARNESS_GITHUB_APP_ID: ${HARNESS_GITHUB_APP_ID:-}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: harness
+      POSTGRES_PASSWORD: harness
+      POSTGRES_DB: harness
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harness -d harness"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build: ../..
+    command: ["migrate"]
+    environment: *harness-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build: ../..
+    command: ["api", "--port", "8080"]
+    environment: *harness-env
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/readyz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    build: ../..
+    command: ["worker"]
+    environment: *harness-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:
