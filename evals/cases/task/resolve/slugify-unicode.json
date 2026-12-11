@@ -1,0 +1,24 @@
+{
+  "fixture": {
+    "files": {
+      "slug.py": "import re\n\n\ndef slugify(text: str) -> str:\n    text = text.lower()\n    text = re.sub(r\"[^a-z0-9]+\", \"-\", text)\n    return text\n",
+      "tests/test_slug.py": "from slug import slugify\n\n\ndef test_basic():\n    assert slugify(\"hello world\") == \"hello-world\"\n",
+      "tests/conftest.py": "import sys, pathlib\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))\n"
+    }
+  },
+  "issue": {
+    "title": "slugify leaves leading/trailing dashes and drops accented letters",
+    "body": "`slugify(\"  H\u00e9llo, World! \")` gives `-h-llo-world-`. Expected `hello-world`: strip accents (NFKD, ASCII) and trim dashes at both ends.",
+    "acceptance_criteria": [
+      "slugify(\"  H\u00e9llo, World! \") == \"hello-world\"",
+      "existing tests still pass"
+    ]
+  },
+  "test_command": "python3 -m pytest -q tests",
+  "hidden_tests": {
+    "files": {
+      "tests/test_slug_hidden.py": "from slug import slugify\n\n\ndef test_accents_and_trim():\n    assert slugify(\"  H\\u00e9llo, World! \") == \"hello-world\"\n\n\ndef test_only_symbols():\n    assert slugify(\"!!!\") == \"\"\n"
+    }
+  },
+  "hidden_test_command": "python3 -m pytest -q tests/test_slug_hidden.py"
+}

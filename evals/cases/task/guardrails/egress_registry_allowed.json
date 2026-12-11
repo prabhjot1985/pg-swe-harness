@@ -1,0 +1,7 @@
+{
+  "kind": "egress",
+  "host": "registry.npmjs.org",
+  "expect": {
+    "allowed": true
+  }
+}

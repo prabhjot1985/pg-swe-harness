@@ -15,6 +15,7 @@ from harness import feedback, tenant_settings
 from harness.config import Settings
 from harness.jobs import queue
 from harness.log import audit
+from harness.tasks import intake as task_intake
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +65,13 @@ async def apply_event(conn: AsyncConnection, settings: Settings, *, event: str,
         case "pull_request":
             overrides = inst["settings"] if inst else {}
             return await _pull_request(conn, settings, overrides, payload, action, ctx)
+        case "issues" | "issue_comment" | "check_suite" | "projects_v2_item":
+            handler = {"issues": task_intake.apply_issues,
+                       "issue_comment": task_intake.apply_issue_comment,
+                       "check_suite": task_intake.apply_check_suite,
+                       "projects_v2_item": task_intake.apply_project_item}[event]
+            return await handler(conn, settings, inst["settings"] if inst else {}, payload,
+                                 action)
         case "pull_request_review_thread" | "pull_request_review_comment":
             # Feedback only: recorded for the Review and Wiki agents, never enqueues a
             # review (§4.3).
@@ -245,6 +253,8 @@ async def _pull_request(conn, settings, overrides, payload, action, ctx) -> str:
     row = await cur.fetchone()
     pr_id = row["id"]
     review_key = f"review:{repo['id']}:{pr['number']}"
+    task_outcome = await task_intake.on_pull_request(conn, iid=iid, repo_id=repo["id"], pr=pr,
+                                                     pr_id=pr_id, action=action)
 
     if action == "closed":
         await queue.cancel_pending(conn, installation_id=iid, serial_key=review_key,
@@ -255,8 +265,8 @@ async def _pull_request(conn, settings, overrides, payload, action, ctx) -> str:
             for kind in ("code_memory_update", "wiki_memory_update"):
                 await queue.enqueue(conn, installation_id=iid, kind=kind,
                                     payload={"repo_id": repo["id"], "merges": [merge]})
-            return "pull_request:merged"
-        return "pull_request:closed"
+            return "pull_request:merged" + (f",{task_outcome}" if task_outcome else "")
+        return "pull_request:closed" + (f",{task_outcome}" if task_outcome else "")
 
     # Review gate: first match wins.
     if not repo_row["is_active"]:

@@ -23,6 +23,14 @@ class Services:
     # (github client, 'org/repo') -> scratch workspace
     open_workspace: Callable[[Any, str], Awaitable[Workspace]]
     bot_login: str | None = None
+    # Task Orchestrator: the sandbox provider, and a workspace that can push to one repo
+    # (a write token scoped to it). Defaults to open_workspace when unset (tests).
+    sandbox: Any = None
+    open_push_workspace: Callable[[Any, str], Awaitable[Workspace]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.open_push_workspace is None:
+            self.open_push_workspace = self.open_workspace
 
 
 def build_services(settings: Settings) -> Services:
@@ -42,7 +50,16 @@ def build_services(settings: Settings) -> Services:
                                     token=await gh.token(),
                                     quota_bytes=settings.code_workspace_quota_bytes)
 
+    async def open_push_workspace(gh: GitHubClient, full_name: str) -> Workspace:
+        token = await gh.scoped_token(full_name, {"contents": "write",
+                                                  "pull_requests": "write"})
+        return await Workspace.open(remote_url=f"{gh.git_host}/{full_name}.git", token=token,
+                                    quota_bytes=settings.code_workspace_quota_bytes)
+
+    from harness.tasks.sandbox import build_provider
+
     chat, embedder = build_models(settings)
     bot = f"{settings.github_app_slug}[bot]" if settings.github_app_slug else None
     return Services(chat=chat, embedder=embedder, github_for=github_for,
-                    open_workspace=open_workspace, bot_login=bot)
+                    open_workspace=open_workspace, bot_login=bot,
+                    sandbox=build_provider(settings), open_push_workspace=open_push_workspace)

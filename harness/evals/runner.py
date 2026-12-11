@@ -181,31 +181,31 @@ def gate(candidate: list[dict], baseline: list[dict], settings: Settings) -> lis
     return failures
 
 
-async def load_runs(conn, *, candidate_id: str | None = None, baseline: bool = False
-                    ) -> list[dict]:
+async def load_runs(conn, *, candidate_id: str | None = None, baseline: bool = False,
+                    agent: str = "review") -> list[dict]:
     if baseline:
         cur = await conn.execute(
-            "SELECT suite, config, metrics FROM eval_runs WHERE agent = 'review'"
-            " AND is_baseline")
+            "SELECT suite, config, metrics FROM eval_runs WHERE agent = %s AND is_baseline",
+            (agent,))
     else:
         cur = await conn.execute(
-            "SELECT suite, config, metrics FROM eval_runs WHERE agent = 'review'"
-            " AND candidate_id = %s", (candidate_id,))
+            "SELECT suite, config, metrics FROM eval_runs WHERE agent = %s"
+            " AND candidate_id = %s", (agent, candidate_id))
     return list(await cur.fetchall())
 
 
-async def promote(conn, candidate_id: str) -> int:
+async def promote(conn, candidate_id: str, agent: str = "review") -> int:
     """Mark the candidate's runs as the baseline (after maintainer sign-off)."""
     cur = await conn.execute(
-        "SELECT DISTINCT suite FROM eval_runs WHERE agent = 'review' AND candidate_id = %s",
-        (candidate_id,))
+        "SELECT DISTINCT suite FROM eval_runs WHERE agent = %s AND candidate_id = %s",
+        (agent, candidate_id))
     suites = [r["suite"] for r in await cur.fetchall()]
     if not suites:
         return 0
-    await conn.execute("UPDATE eval_runs SET is_baseline = false WHERE agent = 'review'"
-                       " AND suite = ANY(%s)", (suites,))
-    cur = await conn.execute("UPDATE eval_runs SET is_baseline = true WHERE agent = 'review'"
-                             " AND candidate_id = %s", (candidate_id,))
+    await conn.execute("UPDATE eval_runs SET is_baseline = false WHERE agent = %s"
+                       " AND suite = ANY(%s)", (agent, suites))
+    cur = await conn.execute("UPDATE eval_runs SET is_baseline = true WHERE agent = %s"
+                             " AND candidate_id = %s", (agent, candidate_id))
     return cur.rowcount
 
 

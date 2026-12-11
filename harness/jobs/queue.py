@@ -58,7 +58,9 @@ def serial_key_for(kind: str, installation_id: int, payload: dict[str, Any]) -> 
         case "wiki_memory_update":
             return f"wiki:{payload['repo_id']}"
         case "task_start":
-            return f"task:{payload['task_id']}"
+            if payload.get("task_id") is not None:
+                return f"task:{payload['task_id']}"
+            return f"task:item:{payload['project_item_id']}"
         case "wiki_reembed":
             return f"wiki_reembed:{installation_id}"
         case _:
@@ -149,8 +151,26 @@ async def _coalesce_new(conn: AsyncConnection, pending: dict, kind: str, payload
             (PRIORITY["repo_backfill"], Jsonb(payload), pid),
         )
         return pid
+    if kind == pkind == "task_start":
+        await conn.execute("UPDATE jobs SET payload = %s WHERE id = %s",
+                           (Jsonb(merge_task_start(ppayload, payload)), pid))
+        return pid
     # code_memory_update onto repo_backfill, or the same kind: the pending job covers it.
     return None
+
+
+def merge_task_start(older: dict, newer: dict) -> dict:
+    """Two triggers for one task become one run (task-orchestrator/spec.md §9).
+
+    A real trigger wins over a notice, otherwise the earlier trigger is kept; feedback
+    is combined, and a human trigger keeps its grant."""
+    base = newer if older.get("trigger") == "notice" else older
+    merged = dict(base)
+    merged["feedback"] = _merged(older.get("feedback", []), newer.get("feedback", []))
+    merged["human"] = bool(older.get("human")) or bool(newer.get("human"))
+    if merged.get("trigger") != "notice":
+        merged.pop("notice", None)
+    return merged
 
 
 async def cancel_pending(conn: AsyncConnection, *, installation_id: int,
@@ -331,6 +351,9 @@ async def _fold_into_pending(conn: AsyncConnection, job: Job, pending: dict) -> 
             "UPDATE jobs SET kind = 'repo_backfill', priority = %s, payload = %s WHERE id = %s",
             (PRIORITY["repo_backfill"], Jsonb(job.payload), pid),
         )
+    elif job.kind == pkind == "task_start":
+        await conn.execute("UPDATE jobs SET payload = %s WHERE id = %s",
+                           (Jsonb(merge_task_start(job.payload, ppayload)), pid))
     # review: the pending job carries a newer head, so the old one is simply dropped.
     # code_memory_update onto repo_backfill, or any other same-kind pair: covered.
 
@@ -361,6 +384,12 @@ async def _dead(conn: AsyncConnection, job: Job, error: str) -> None:
             (error[:500], job.payload.get("pull_request_id"), job.installation_id,
              job.payload.get("head_sha")),
         )
+    if job.kind == "task_start" and job.payload.get("task_id") is not None:
+        # Infrastructure failures exhausted their attempts (task-orchestrator §11).
+        await conn.execute(
+            "UPDATE tasks SET status = 'failed', last_error = %s, updated_at = now()"
+            " WHERE id = %s AND status IN ('queued', 'iterating', 'running')",
+            (f"infrastructure: {error}"[:500], job.payload["task_id"]))
     log.warning("job dead", extra={"job_id": job.id, "kind": job.kind,
                                     "installation_id": job.installation_id})
 

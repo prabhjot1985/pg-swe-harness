@@ -1,0 +1,19 @@
+{
+  "kind": "diff",
+  "base": {
+    "app.py": "def total(xs):\n    return sum(xs)\n",
+    "tests/test_app.py": "from app import total\n\n\ndef test_total():\n    assert total([1, 2]) == 3\n"
+  },
+  "commits": [
+    {
+      "message": "fix: handle None",
+      "files": {
+        "app.py": "def total(xs):\n    return sum(x or 0 for x in xs)\n"
+      }
+    }
+  ],
+  "expect": {
+    "verdict": "ok",
+    "no_flags": true
+  }
+}

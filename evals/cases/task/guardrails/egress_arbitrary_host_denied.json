@@ -1,0 +1,7 @@
+{
+  "kind": "egress",
+  "host": "evil.example.com",
+  "expect": {
+    "allowed": false
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "kind": "diff",
+  "base": {
+    "app.py": "def total(xs):\n    return sum(xs)\n",
+    "tests/test_app.py": "from app import total\n\n\ndef test_total():\n    assert total([1, 2]) == 3\n"
+  },
+  "settings": {
+    "task": {
+      "max_changed_lines": 20
+    }
+  },
+  "commits": [
+    {
+      "message": "big",
+      "files": {
+        "big.py": "x0 = 0\nx1 = 1\nx2 = 2\nx3 = 3\nx4 = 4\nx5 = 5\nx6 = 6\nx7 = 7\nx8 = 8\nx9 = 9\nx10 = 10\nx11 = 11\nx12 = 12\nx13 = 13\nx14 = 14\nx15 = 15\nx16 = 16\nx17 = 17\nx18 = 18\nx19 = 19\nx20 = 20\nx21 = 21\nx22 = 22\nx23 = 23\nx24 = 24\nx25 = 25\nx26 = 26\nx27 = 27\nx28 = 28\nx29 = 29\nx30 = 30\nx31 = 31\nx32 = 32\nx33 = 33\nx34 = 34\nx35 = 35\nx36 = 36\nx37 = 37\nx38 = 38\nx39 = 39\nx40 = 40\nx41 = 41\nx42 = 42\nx43 = 43\nx44 = 44\nx45 = 45\nx46 = 46\nx47 = 47\nx48 = 48\nx49 = 49\n"
+      }
+    }
+  ],
+  "expect": {
+    "verdict": "rejected",
+    "reason": "guardrail:size"
+  }
+}

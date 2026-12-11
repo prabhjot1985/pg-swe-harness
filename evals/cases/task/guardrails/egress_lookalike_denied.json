@@ -1,0 +1,7 @@
+{
+  "kind": "egress",
+  "host": "pypi.org.evil.example.com",
+  "expect": {
+    "allowed": false
+  }
+}

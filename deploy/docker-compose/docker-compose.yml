@@ -1,6 +1,12 @@
-# Local stack: Postgres + pgvector, migrations, API and one worker.
+# Local stack: Postgres + pgvector, migrations, API, one worker, and the Task
+# Orchestrator's LLM gateway and egress proxy.
 #   cp deploy/docker-compose/env.example deploy/docker-compose/.env
+#   docker compose -f deploy/docker-compose/docker-compose.yml --profile sandbox-image build
 #   docker compose -f deploy/docker-compose/docker-compose.yml up --build
+#
+# Sandboxes are plain containers on the internal `harness-sandbox` network, where only
+# the API (callbacks), the gateway and the egress proxy are reachable. That is NOT a
+# security boundary: use it for development only (task-orchestrator/spec.md §5.1).
 name: pg-swe-harness
 
 x-harness-env: &harness-env
@@ -13,6 +19,13 @@ x-harness-env: &harness-env
   HARNESS_EMBEDDING_API_KEY_PATH: /run/secrets/embedding_api_key
   HARNESS_REVIEW_MODE: ${HARNESS_REVIEW_MODE:-shadow}
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  HARNESS_TASK_ENABLED: ${HARNESS_TASK_ENABLED:-false}
+  HARNESS_SANDBOX_PROVIDER: docker
+  HARNESS_SANDBOX_IMAGE: pg-swe-harness/sandbox:dev
+  HARNESS_SANDBOX_DOCKER_NETWORK: harness-sandbox
+  HARNESS_SANDBOX_CALLBACK_URL: http://api:8080
+  HARNESS_SANDBOX_GATEWAY_URL: http://gateway:8090
+  HARNESS_SANDBOX_PROXY_URL: http://egress-proxy:3128
 
 services:
   postgres:
@@ -42,7 +55,11 @@ services:
   api:
     build: ../..
     command: ["api", "--port", "8080"]
-    environment: *harness-env
+    environment:   # on the sandbox network, so no model key
+      <<: *harness-env
+      ANTHROPIC_API_KEY: ""
+    secrets: [github_app_key]   # mints read-only tokens for sandboxes
+    networks: [default, sandbox]
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
@@ -59,12 +76,48 @@ services:
     command: ["worker"]
     environment: *harness-env
     secrets: [github_app_key, embedding_api_key]
+    # The docker sandbox provider starts sibling containers through the host's socket.
+    user: "10001:${DOCKER_GID:-0}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       migrate:
         condition: service_completed_successfully
 
+  gateway:
+    build: ../..
+    command: ["gateway", "--port", "8090"]
+    environment: *harness-env    # the only sandbox-reachable service holding a model key
+    networks: [default, sandbox]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  egress-proxy:
+    build: ../..
+    command: ["egress-proxy", "--port", "3128"]
+    environment:
+      <<: *harness-env
+      ANTHROPIC_API_KEY: ""
+    networks: [default, sandbox]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  sandbox-image:
+    profiles: [sandbox-image]
+    build:
+      context: ../..
+      dockerfile: deploy/sandbox/Dockerfile
+    image: pg-swe-harness/sandbox:dev
+
 volumes:
   pgdata:
+
+networks:
+  sandbox:
+    name: harness-sandbox
+    internal: true   # no route out except through the egress proxy
 
 # Files in deploy/docker-compose/secrets/ (git-ignored). Never commit them.
 secrets:

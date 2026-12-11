@@ -50,10 +50,12 @@ class Finding:
     github_comment_id: int | None = None
 
     def record(self) -> dict[str, Any]:
-        """Shape stored in ``reviews.findings`` (spec.md §3)."""
+        """Shape stored in ``reviews.findings`` (spec.md §3, plus ``body`` so shadow
+        findings, which are never posted, can be labelled; migration 0003)."""
         return {"finding_id": self.finding_id, "file": self.file,
                 "line_start": self.line_start, "line_end": self.line_end, "side": self.side,
                 "category": self.category, "severity": self.severity, "title": self.title,
+                "body": self.body,
                 "cited_rule_ids": self.cited_rule_ids, "posted_inline": self.posted_inline,
                 "github_comment_id": self.github_comment_id}
 

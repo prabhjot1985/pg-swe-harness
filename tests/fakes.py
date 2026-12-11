@@ -161,6 +161,15 @@ class FakeGitHub:
         self.permissions: dict[str, str] = {}
         self.reject_inline_once = False
         self._ids = itertools.count(1000)
+        # Task Orchestrator
+        self.git_host = "https://github.com"
+        self.remotes: dict[str, LocalRepo] = {}       # full name -> repo behind branch_head
+        self.issues: dict[tuple[str, int], dict] = {}
+        self.issue_comment_store: dict[tuple[str, int], list[dict]] = {}
+        self.labels: dict[tuple[str, int], set[str]] = {}
+        self.pulls: list[dict] = []
+        self.suite_runs: dict[int, list[dict]] = {}
+        self.scoped: list[tuple[str, dict]] = []
 
     async def token(self) -> str:
         return "fake-token"
@@ -216,15 +225,113 @@ class FakeGitHub:
         self.check_runs[check_run_id].update(status="completed", conclusion=conclusion,
                                              title=title)
 
+    # -- tasks -------------------------------------------------------------
+
+    async def scoped_token(self, repo, permissions):
+        self.scoped.append((repo, permissions))
+        return "scoped-" + "-".join(f"{k}:{v}" for k, v in sorted(permissions.items()))
+
+    async def issue(self, repo, number):
+        return self.issues.get((repo, number), {"number": number, "title": "Issue",
+                                                "body": "", "state": "open", "labels": [],
+                                                "user": {"login": "reporter"}})
+
+    async def list_issue_comments(self, repo, number, limit=100):
+        return self.issue_comment_store.get((repo, number), [])
+
+    async def add_labels(self, repo, number, labels):
+        self.labels.setdefault((repo, number), set()).update(labels)
+
+    async def remove_label(self, repo, number, label):
+        self.labels.setdefault((repo, number), set()).discard(label)
+
+    async def branch_head(self, repo, branch):
+        remote = self.remotes.get(repo)
+        if remote is None:
+            return None
+        try:
+            return remote.git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+        except subprocess.CalledProcessError:
+            return None
+
+    async def file_at(self, repo, path, ref):
+        remote = self.remotes.get(repo)
+        try:
+            return remote.git("show", f"{ref}:{path}").encode() + b"\n" if remote else None
+        except subprocess.CalledProcessError:
+            return None
+
+    async def create_pull(self, repo, *, title, head, base, body, draft=True):
+        pr = {"number": next(self._ids), "title": title, "head": head, "base": base,
+              "body": body, "draft": draft, "state": "open"}
+        self.pulls.append(pr)
+        return pr
+
+    async def find_pull(self, repo, *, head_owner, branch):
+        return next((p for p in self.pulls if p["head"] == branch), None)
+
+    async def suite_check_runs(self, repo, suite_id):
+        return self.suite_runs.get(suite_id, [])
+
+    async def check_run_annotations(self, repo, check_run_id):
+        return []
+
+    async def review_threads(self, repo, number):
+        return []
+
+    async def graphql(self, query, variables):
+        return {}
+
+    def comments_on(self, repo: str, number: int) -> list[str]:
+        return [b for r, n, b in self.issue_comments if (r, n) == (repo, number)]
+
     @property
     def posted(self) -> list[dict]:
         return [r for rs in self.reviews.values() for r in rs]
 
 
+class FakeSandbox:
+    """Records launches; the test plays the sandbox through the callback endpoints."""
+
+    name = "docker"
+
+    def __init__(self):
+        self.launched: list[Any] = []
+        self.terminated: list[str] = []
+        self.states: dict[str, str] = {}
+        self.fail_next = False
+
+    async def launch(self, spec):
+        from harness.tasks.sandbox import SandboxError, SandboxRef
+
+        if self.fail_next:
+            self.fail_next = False
+            raise SandboxError("throttled")
+        self.launched.append(spec)
+        ref = f"c{spec.run_id}"
+        self.states[ref] = "running"
+        return SandboxRef(self.name, ref, spec.run_id)
+
+    async def status(self, ref):
+        return self.states.get(ref.ref, "stopped")
+
+    async def terminate(self, ref):
+        self.terminated.append(ref.ref)
+        self.states[ref.ref] = "stopped"
+
+    async def list_running(self):
+        from harness.tasks.sandbox import SandboxRef
+
+        return [SandboxRef(self.name, r, int(r[1:]) if r[1:].isdigit() else None)
+                for r, st in self.states.items() if st == "running"]
+
+
 def make_services(repos: dict[str, LocalRepo], *, chat: FakeChat | None = None,
-                  embedder: FakeEmbedder | None = None, github: FakeGitHub | None = None
-                  ) -> Services:
+                  embedder: FakeEmbedder | None = None, github: FakeGitHub | None = None,
+                  sandbox: FakeSandbox | None = None) -> Services:
     gh = github or FakeGitHub()
+    for name, repo in repos.items():
+        gh.remotes.setdefault(name, repo)
 
     async def open_workspace(_gh: Any, full_name: str) -> Workspace:
         return await Workspace.open(remote_url=repos[full_name].url, token=None,
@@ -232,4 +339,4 @@ def make_services(repos: dict[str, LocalRepo], *, chat: FakeChat | None = None,
 
     return Services(chat=chat or FakeChat(), embedder=embedder or FakeEmbedder(),
                     github_for=lambda _iid, _url: gh, open_workspace=open_workspace,
-                    bot_login="harness[bot]")
+                    bot_login="harness[bot]", sandbox=sandbox or FakeSandbox())

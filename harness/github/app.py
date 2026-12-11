@@ -86,6 +86,27 @@ class GitHubApp:
             self._tokens[installation_id] = token
             return token.value
 
+    async def scoped_token(self, installation_id: int, api_url: str, *, repository: str,
+                           permissions: dict[str, str]) -> tuple[str, datetime]:
+        """A fresh token restricted to one repository and the given permissions.
+
+        Never cached: sandboxes get read-only ones (task-orchestrator/spec.md §5.3) and the
+        worker mints a write one at publish time.
+        """
+        resp = await self._client.post(
+            f"{api_url.rstrip('/')}/app/installations/{installation_id}/access_tokens",
+            headers={
+                "Authorization": f"Bearer {self.app_jwt()}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            json={"repositories": [repository.split("/", 1)[-1]], "permissions": permissions},
+        )
+        raise_for_rate_limit(resp)
+        resp.raise_for_status()
+        body = resp.json()
+        return body["token"], datetime.fromisoformat(body["expires_at"].replace("Z", "+00:00"))
+
     def forget(self, installation_id: int) -> None:
         """Drop a cached token (on uninstall or a 401)."""
         self._tokens.pop(installation_id, None)

@@ -101,9 +101,9 @@ class Workspace:
         self.close()
 
     async def git(self, *args: str, timeout: float = GIT_TIMEOUT_S,  # noqa: ASYNC109
-                  check: bool = True) -> bytes:
+                  check: bool = True, extra_env: dict[str, str] | None = None) -> bytes:
         proc = await asyncio.create_subprocess_exec(
-            "git", *args, cwd=self.path, env=self._env,
+            "git", *args, cwd=self.path, env={**self._env, **(extra_env or {})},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout)
