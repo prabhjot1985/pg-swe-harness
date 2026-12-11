@@ -1,26 +1,153 @@
 # pg-swe-harness
 
-An enterprise-grade, multi-tenant, self-hosted **PostgreSQL + `pgvector` Software Engineering (SWE) Agent Harness** uniting codebase memory, tribal wiki lore, and automated PR review.
+An open-source, self-hosted **autonomous software-engineering agent harness** built on **PostgreSQL + `pgvector`**. It picks up coding tasks from your issue tracker, works on them in isolated sandboxes, opens pull requests, reviews every PR with codebase and team context, and learns your team's conventions from merged work.
 
-> **Status:** Architecture & Functional Specifications (`v1` design complete; implementation upcoming).
+You can run it on your own infrastructure. Ready-made Terraform stacks deploy it to **AWS** or **Oracle Cloud (OCI)** as an always-on service.
+
+> **Status:** Design phase. The architecture and the specs for the Code, Wiki and PR Review agents are written (`v1`). The Task Orchestrator spec is a **draft**, and the Terraform stacks below are **proposed** with no spec yet. Nothing is implemented yet.
 
 ---
 
 ## Why pg-swe-harness?
 
-Most AI engineering tools either act as stateless diff wrappers (missing repo conventions and architectural context) or sprawl across separate queues, caches, and vector databases.
+Most AI engineering tools fall into one of two groups:
+* **Stateless wrappers** around a diff or a prompt. They don't know your repo's architecture or how your team works.
+* **Sprawling stacks** that need separate queues, caches, vector databases and SaaS control planes.
 
-**pg-swe-harness** separates reasoning into **three specialized agents** coordinated over **one PostgreSQL + `pgvector` database**:
+pg-swe-harness uses **one stateful dependency, Postgres**. All agents share memory, coordination, budgets and evals through it. It runs on infrastructure you control, with your own model keys.
 
-1. **Code Agent** (`code-agent/`) — Sandboxed git diffing, noise pruning, Tree-sitter AST fallback for oversized files, diff-hunk parsing, and per-file structural vector memory (`agent_code_embeddings`).
-2. **Wiki Agent** (`wiki-agent/`) — Extracts org-wide and repo-scoped engineering conventions from merged PRs and review feedback (`agent_wiki_knowledge`), with semantic deduplication, reinforcement, and automatic supersession.
-3. **PR Review Agent** (`review-agent/`) — Blends Code + Wiki JSON context using a prompt-cache-optimized layout, reviews for **security**, **logic**, and **observability** (silent failures, missing metrics/logs for unforeseen edge cases), validates line anchors before calling GitHub, and records findings/spend atomically.
+---
 
-### Key Design Properties
-* **Single Stateful Dependency:** PostgreSQL + `pgvector` serves as relational store, HNSW vector store (`iterative_scan`), durable fair-share job queue (`FOR UPDATE SKIP LOCKED`), spend ledger, and eval store.
-* **Multi-Tenant by Design:** `installation_id` isolation across every table, optional PostgreSQL Row-Level Security (RLS), per-tenant concurrency caps, shared GitHub rate-limit cooldowns, and monthly USD spend ceilings.
-* **Prompt-Cache First:** Static review rubric and org-wide rules sit at the front of the prompt prefix; per-PR diffs sit last.
-* **Offline + Online Evals:** Swappable `GitHubSink` and `CaptureSink` drive the exact same production pipeline against fix-reversal, observability, and clean-PR golden suites with a worst-of-3 promotion gate.
+## What it does
+
+| Loop | Trigger | Outcome |
+|---|---|---|
+| **Build** | An issue is marked ready for an agent (label, assignment or `/agent` comment) | The Task Orchestrator implements the change in a sandbox, runs the tests and opens a **draft PR** linked to the issue |
+| **Review** | A PR is opened or updated (by a human or an agent) | The PR Review Agent posts line-anchored findings on security, logic and observability |
+| **Iterate** | Review comments, failing CI or `/agent fix` on an agent PR | The Task Orchestrator pushes follow-up commits, up to a set iteration and cost budget |
+| **Learn** | A PR is merged | Code memory and team conventions (wiki) are updated, and later tasks and reviews use them |
+
+**Humans stay in charge of merges.** Agents push only to `agent/*` branches and open draft PRs. v1 never merges automatically.
+
+---
+
+## Agents
+
+| Agent | Role | Runs repo code? | Spec |
+|---|---|---|---|
+| **Code Agent** | Codebase memory: diff fetching, noise pruning, Tree-sitter AST summaries, per-file vector memory (`agent_code_embeddings`) | No | [`code-agent/spec.md`](./code-agent/spec.md) |
+| **Wiki Agent** | Team conventions: pulls org- and repo-level rules from merged PRs and review feedback (`agent_wiki_knowledge`), with dedupe and supersession | No | [`wiki-agent/spec.md`](./wiki-agent/spec.md) |
+| **PR Review Agent** | Combines Code and Wiki context in a prompt-cache-friendly layout, reviews for security, logic and observability, and checks line anchors before posting | No | [`review-agent/spec.md`](./review-agent/spec.md) |
+| **Task Orchestrator** *(draft)* | Autonomous implementer: turns an issue into a tested PR by driving a pluggable coding-agent runtime inside an isolated sandbox | **Yes, sandboxed** | [`task-orchestrator/spec.md`](./task-orchestrator/spec.md) |
+
+The Task Orchestrator is the only component that runs untrusted repository code. The review and memory paths keep their guarantee that repo code is never executed (`core.hooksPath=/dev/null`, no checkout scripts). That split lets the review path run on cheap shared workers while builds get strong isolation.
+
+---
+
+## How it runs all day
+
+```
+ Task sources                    Control plane (always on)                     Sandboxed runners (ephemeral)
+ ────────────                    ─────────────────────────                     ─────────────────────────────
+ GitHub Issues / Projects ─┐     ┌───────────────────────────┐
+ Jira (adapter)           ─┼───► │ API (webhooks + pollers)  │
+ /agent PR comments       ─┘     │  verify, dedupe, enqueue  │
+                                 └────────────┬──────────────┘
+                                              ▼
+                                 ┌───────────────────────────┐   claim (SKIP LOCKED,
+                                 │ PostgreSQL + pgvector     │◄── per-tenant caps,
+                                 │ jobs · memory · spend ·   │    spend ceilings)
+                                 │ evals · task state        │
+                                 └────────────┬──────────────┘
+                                              ▼
+                                 ┌───────────────────────────┐   launch 1 sandbox    ┌──────────────────────────┐
+                                 │ Workers                   │ ───────────────────►  │ Fargate task / OCI       │
+                                 │ review · memory · task    │   per task            │ Container Instance       │
+                                 │ orchestration             │ ◄───────────────────  │ clone → setup → agent    │
+                                 └────────────┬──────────────┘   result + patch      │ → tests → push branch    │
+                                              │                                      └──────────────────────────┘
+                                              ▼                                          egress via allowlist proxy
+                                 Draft PR ─► PR Review Agent ─► Task Orchestrator iterates ─► human merges ─► Learn
+```
+
+**Lifecycle of a task:**
+1. **Intake.** A task source adapter turns an issue into a `TaskSpec`: title, body, acceptance criteria, repo, base branch and budget. It is stored as a `task` job.
+2. **Context.** The Code Agent and Wiki Agent build a context bundle: related files plus team rules. The bundle is written into the workspace as `AGENTS.md` / `CLAUDE.md`, so any runner picks it up natively.
+3. **Sandbox.** The worker starts one fresh container for this task. It clones the repo with a short-lived token scoped to that repo, then runs the repo's setup (see below).
+4. **Run.** The selected coding-agent runtime works headless until it finishes or hits a limit: wall-clock time, tokens or dollars.
+5. **Verify.** The harness runs the repo's test and lint commands itself, rather than trusting the agent's own report. Failing work is retried within budget or reported back on the issue.
+6. **Publish.** The worker, not the sandbox, pushes `agent/<issue>-<slug>`, opens a draft PR and updates the issue/Project status.
+7. **Iterate and learn.** Review findings and CI failures re-queue the task with that feedback, up to `task.max_iterations`. On merge, the memory update jobs run.
+
+**Scheduled background work.** Code-memory backfill, wiki consolidation, eval runs and, optionally, maintenance tasks you opt into (dependency bumps, flaky-test triage). These run as low-priority jobs that use spare capacity.
+
+---
+
+## Design decisions
+
+### 1. Coding-agent runtime: pluggable, bring your own
+
+The harness does not build its own coding agent. It **orchestrates existing headless coding agents** through a small `AgentRunner` interface (task + workspace + context + budget → result), so you can swap runtimes and compare them on the same eval suite.
+
+| Runner | Headless mode | License | Notes |
+|---|---|---|---|
+| **Claude Code** | `claude -p` / Claude Agent SDK | Proprietary CLI (free to install, BYO API key) | Strong at multi-step, repo-wide changes; reads `CLAUDE.md` |
+| **OpenAI Codex CLI** | `codex exec` | Apache-2.0 | Fully open source; reads `AGENTS.md` |
+| **OpenHands** | headless / CLI mode | MIT | Fully open, works with any model including self-hosted; heavier runtime |
+| **Aider** *(later)* | scripted mode | Apache-2.0 | Lightweight, any model |
+
+**Recommendation:** ship the **Claude Code** and **Codex CLI** adapters in v1. The operator chooses one per deployment or per repo with `agent.runner`. Add **OpenHands** for teams that need an all-open-source or self-hosted-model stack. Each runner's built-in sandbox is turned off or set to permissive, because the harness provides the outer sandbox. For unattended operation, use API keys, not personal subscriptions.
+
+### 2. Sandbox: one ephemeral container per task
+
+| Concern | Choice |
+|---|---|
+| Isolation unit | One container per task, destroyed afterwards. No shared state between tasks or tenants |
+| AWS | **ECS on Fargate** run-tasks, each in its own lightweight VM, with no nodes to manage |
+| OCI | **OCI Container Instances**: serverless, VM-isolated, created per task |
+| Base image | `pg-swe-harness/sandbox` with common toolchains (Node, Python, Go, Java, Rust) plus all supported runner CLIs |
+| Per-repo setup | Optional `.agentharness/setup.sh` and `test`/`lint` commands in `.agentharness/config.yml`; `.devcontainer/devcontainer.json` support later |
+| Network | No inbound traffic. Outbound goes through an allowlist proxy: package registries, the harness LLM gateway, and git fetch only |
+| Credentials | The sandbox gets a **read-only**, repo-scoped GitHub App token. The worker does the push. LLM calls go through the harness **LLM gateway**, which adds the real key and enforces the budget, so the key never enters the sandbox |
+| Limits | CPU and memory per task size, wall-clock timeout, token/$ budget per task, and per-tenant concurrency caps |
+
+**Known limit:** Fargate and Container Instances don't allow privileged containers, so repos whose tests need Docker (for example Testcontainers) won't work in v1. A later tier can add EKS/OKE nodes with Kata Containers or gVisor for those repos.
+
+### 3. Where work comes from: your tracker, not a new one
+
+pg-swe-harness **does not ship its own task manager**. The Postgres `jobs` table is an internal execution queue, not a board for humans. Tasks come in through a `TaskSource` interface, and status is written back to the tracker your team already uses.
+
+| Source | Trigger | Status written back | Phase |
+|---|---|---|---|
+| **GitHub Issues** | Label `agent:ready`, assignment to the bot, or an `/agent` comment | Issue comments plus a linked draft PR | **v1 (default)** |
+| **GitHub Projects (v2)** | Item moved to an "Agent Ready" status column | Updates the Project's `Status` field (In Progress → In Review) through GraphQL | **v1** |
+| **PR comments** | `/agent fix …` on any PR | Follow-up commits | **v1** |
+| **Jira Cloud** | Webhook on a status transition or label | Issue transitions plus a comment linking the PR | v1.x |
+| **Linear / GitLab** | — | — | Later (the `provider` column is already reserved) |
+
+GitHub Issues + Projects is the default because the GitHub App already has to be installed for PRs and reviews. That gives one auth model, one set of webhooks and no extra system to run.
+
+---
+
+## Deployment
+
+| Target | Path *(planned)* | What it provisions |
+|---|---|---|
+| **Local / dev** | `deploy/docker-compose/` | Postgres + pgvector, API, workers, sandboxes run as local Docker containers |
+| **AWS** | `deploy/terraform/aws/` | VPC with private subnets, **RDS for PostgreSQL** (pgvector), ECS Fargate services (API + workers), on-demand Fargate sandbox tasks, ALB for webhooks, egress proxy, LLM gateway, Secrets Manager, ECR, CloudWatch |
+| **Oracle Cloud** | `deploy/terraform/oci/` | VCN with private subnets, **OCI Database with PostgreSQL** (pgvector), Container Instances (API, workers, per-task sandboxes), Load Balancer, egress proxy, LLM gateway, OCI Vault, OCIR, OCI Logging |
+
+Each stack has the same module structure (`network`, `database`, `control-plane`, `sandbox-runner`, `secrets`, `observability`). The main inputs are: GitHub App credentials, the LLM provider and key, `agent.runner`, sandbox size, and monthly spend ceilings.
+
+---
+
+## Key properties
+
+* **Single stateful dependency.** Postgres + `pgvector` is the relational store, HNSW vector store (`iterative_scan`), durable fair-share job queue (`FOR UPDATE SKIP LOCKED`), spend ledger, task state and eval store.
+* **Multi-tenant.** `installation_id` isolation on every table, optional Row-Level Security, per-tenant concurrency caps, shared GitHub rate-limit cooldowns and monthly USD spend ceilings that cover both review and task work.
+* **Safe by default.** The review path never executes code. The task path runs code only in disposable, network-restricted sandboxes. Fork PRs are off by default. Agents never merge.
+* **Prompt-cache first.** The static rubric and org rules go at the start of the prompt; per-PR or per-task content goes last.
+* **Evals before promotion.** The same pipeline runs against golden suites through a swappable `GitHubSink` / `CaptureSink`, with a worst-of-3 promotion gate. Task Orchestrator runners are scored on resolved-issue rate, test pass rate and cost per task.
 
 ---
 
@@ -28,25 +155,36 @@ Most AI engineering tools either act as stateless diff wrappers (missing repo co
 
 | Document | Scope |
 |---|---|
-| [`spec.md`](./spec.md) | Shared platform architecture, multi-tenant Postgres + `pgvector` DDL, fair-share queue, security/RLS, spend ledger, observability, and cross-agent eval gate |
+| [`spec.md`](./spec.md) | Shared platform architecture, multi-tenant Postgres + `pgvector` DDL, fair-share queue, security/RLS, spend ledger, observability, cross-agent eval gate |
 | [`code-agent/spec.md`](./code-agent/spec.md) | Sandboxed git workspace, pruning, Tree-sitter AST fallback, `agent_code_embeddings`, `CodeContextPayload` contract |
-| [`wiki-agent/spec.md`](./wiki-agent/spec.md) | Tribal knowledge extraction, org vs. repo scoping, semantic dedupe/supersession, `WikiGuardrailsPayload` contract |
+| [`wiki-agent/spec.md`](./wiki-agent/spec.md) | Team-convention extraction, org vs. repo scoping, semantic dedupe/supersession, `WikiGuardrailsPayload` contract |
 | [`review-agent/spec.md`](./review-agent/spec.md) | Prompt-cache ordering, observability rubric, diff-hunk anchor validation, `GitHubSink` / `CaptureSink`, online feedback loop |
+| [`task-orchestrator/spec.md`](./task-orchestrator/spec.md) *(draft)* | `TaskSource`, `SandboxProvider` and `AgentRunner` interfaces, sandbox lifecycle, LLM gateway, verification and diff guardrails, iteration loop, task evals |
+| `deploy/README.md` *(planned)* | Terraform modules for AWS and OCI, sizing, upgrades, teardown |
 
 ---
 
-## Repository Hygiene (Public OSS Rules)
+## Open questions
 
-This repository is public. Contributors and maintainers must **never** commit:
+Input on these is welcome; please open a discussion.
+* Should tasks also run on GitLab/Bitbucket in v1.x, or should Jira come first?
+* Should the sandbox tier for Docker-in-tests (Kata/gVisor on EKS/OKE) be part of v1?
+* Should a single task be able to run on several runners at once and keep the best PR (a "best-of-N" mode)?
+
+---
+
+## Repository hygiene (public OSS rules)
+
+This repository is public. Never commit:
 * GitHub App private keys (`*.pem`, `*.key`), webhook secrets, or OAuth/installation tokens
-* `.env` files, database credentials, or LLM API keys
-* Proprietary customer/tenant repository code, PR diffs, or private webhook payloads
+* `.env` files, `*.tfvars` with real values, Terraform state, database credentials, or LLM API keys
+* Proprietary customer/tenant code, PR diffs, issue contents, or private webhook payloads
 
 See [`SECURITY.md`](./SECURITY.md) and [`CONTRIBUTING.md`](./CONTRIBUTING.md) before opening a PR.
 
 ---
 
-## Contributing & License
+## Contributing & license
 
-* Contributions welcome — see [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md).
+* Contributions are welcome. See [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md).
 * Licensed under the [Apache License 2.0](./LICENSE).
