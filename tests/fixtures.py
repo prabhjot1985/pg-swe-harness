@@ -24,7 +24,8 @@ def installation_created(iid: int = 1) -> dict:
 
 def pull_request(action: str = "opened", *, number: int = 7, head: str = "abc123",
                  draft: bool = False, fork: bool = False, merged: bool = False,
-                 base_ref: str = "main", iid: int = 1) -> dict:
+                 base_ref: str = "main", iid: int = 1, base: str = "base000",
+                 title: str = "Add widget", merge_sha: str | None = None) -> dict:
     head_repo = {"id": 999 if fork else REPO["id"]}
     return {
         "action": action,
@@ -32,12 +33,12 @@ def pull_request(action: str = "opened", *, number: int = 7, head: str = "abc123
         "repository": REPO,
         "pull_request": {
             "number": number,
-            "title": "Add widget",
+            "title": title,
             "draft": draft,
             "merged": merged,
-            "merge_commit_sha": "m" + head if merged else None,
+            "merge_commit_sha": (merge_sha or "m" + head) if merged else None,
             "head": {"sha": head, "repo": head_repo},
-            "base": {"ref": base_ref, "sha": "base000"},
+            "base": {"ref": base_ref, "sha": base},
         },
     }
 

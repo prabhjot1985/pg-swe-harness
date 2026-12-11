@@ -1,0 +1,23 @@
+{
+  "title": "Add nightly cleanup job",
+  "fixture": {
+    "type": "files",
+    "base": {
+      "app/jobs/__init__.py": ""
+    },
+    "head": {
+      "app/jobs/__init__.py": "",
+      "app/jobs/cleanup.py": "import logging\nimport time\n\nfrom app.metrics import counter, histogram\n\nlog = logging.getLogger(__name__)\n\n\ndef cleanup_expired_sessions(db, job_id: str) -> int:\n    started = time.monotonic()\n    try:\n        deleted = db.execute(\"DELETE FROM sessions WHERE expires_at < now()\").rowcount\n    except Exception:\n        log.exception(\"session cleanup failed\", extra={\"job_id\": job_id})\n        counter(\"cleanup_failures_total\").inc()\n        raise\n    histogram(\"cleanup_seconds\").observe(time.monotonic() - started)\n    log.info(\"session cleanup done\", extra={\"job_id\": job_id, \"deleted\": deleted})\n    return deleted\n"
+    }
+  },
+  "code_neighbors": [
+    {
+      "file_path": "app/metrics.py",
+      "functional_summary": "counter(name) and histogram(name) return Prometheus metric handles registered on the default registry."
+    }
+  ],
+  "org_rules": [],
+  "repo_rules": [],
+  "expected_findings": [],
+  "expected_snippets": []
+}

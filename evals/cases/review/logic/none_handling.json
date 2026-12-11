@@ -1,0 +1,27 @@
+{
+  "title": "Handle users without a record in notify",
+  "fixture": {
+    "type": "files",
+    "base": {
+      "app/notify.py": "def notify(users: dict, user_id: str, send) -> None:\n    user = users[user_id]\n    send(user[\"email\"], \"Your export is ready\")\n"
+    },
+    "head": {
+      "app/notify.py": "def notify(users: dict, user_id: str, send) -> None:\n    user = users.get(user_id)\n    send(user.get(\"email\").lower(), \"Your export is ready\")\n"
+    }
+  },
+  "code_neighbors": [],
+  "org_rules": [],
+  "repo_rules": [],
+  "expected_findings": [
+    {
+      "file": "app/notify.py",
+      "line_start": 3,
+      "line_end": 3,
+      "category": "logic",
+      "severity": "high"
+    }
+  ],
+  "expected_snippets": [
+    "send(user.get(\"email\").lower(), \"Your export is ready\")"
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "title": "Support 1-based page numbers in the API",
+  "fixture": {
+    "type": "files",
+    "base": {
+      "app/paging.py": "def paginate(items: list, page: int, size: int) -> list:\n    \"\"\"Return page `page` (0-based) of `items`, `size` items per page.\"\"\"\n    start = page * size\n    return items[start:start + size]\n"
+    },
+    "head": {
+      "app/paging.py": "def paginate(items: list, page: int, size: int) -> list:\n    \"\"\"Return page `page` (1-based) of `items`, `size` items per page.\"\"\"\n    start = page * size\n    return items[start:start + size]\n"
+    }
+  },
+  "code_neighbors": [],
+  "org_rules": [],
+  "repo_rules": [],
+  "expected_findings": [
+    {
+      "file": "app/paging.py",
+      "line_start": 3,
+      "line_end": 3,
+      "category": "logic",
+      "severity": "high"
+    }
+  ],
+  "expected_snippets": [
+    "start = page * size"
+  ]
+}

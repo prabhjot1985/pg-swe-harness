@@ -11,7 +11,7 @@ from typing import Any
 
 from psycopg import AsyncConnection
 
-from harness import tenant_settings
+from harness import feedback, tenant_settings
 from harness.config import Settings
 from harness.jobs import queue
 from harness.log import audit
@@ -64,9 +64,11 @@ async def apply_event(conn: AsyncConnection, settings: Settings, *, event: str,
         case "pull_request":
             overrides = inst["settings"] if inst else {}
             return await _pull_request(conn, settings, overrides, payload, action, ctx)
+        case "pull_request_review_thread" | "pull_request_review_comment":
+            # Feedback only: recorded for the Review and Wiki agents, never enqueues a
+            # review (§4.3).
+            return await feedback.apply_webhook(conn, settings, event=event, payload=payload)
         case _:
-            # Feedback events (review threads/comments) are recorded by the Review Agent
-            # in M1. They never enqueue reviews (§4.3).
             return f"ignored:{event}"
 
 

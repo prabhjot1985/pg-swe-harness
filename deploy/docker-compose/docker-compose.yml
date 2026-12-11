@@ -8,6 +8,11 @@ x-harness-env: &harness-env
   HARNESS_WEBHOOK_SECRET: ${HARNESS_WEBHOOK_SECRET:?set HARNESS_WEBHOOK_SECRET in .env}
   HARNESS_ADMIN_TOKEN: ${HARNESS_ADMIN_TOKEN:?set HARNESS_ADMIN_TOKEN in .env}
   HARNESS_GITHUB_APP_ID: ${HARNESS_GITHUB_APP_ID:-}
+  HARNESS_GITHUB_APP_SLUG: ${HARNESS_GITHUB_APP_SLUG:-}
+  HARNESS_GITHUB_PRIVATE_KEY_PATH: /run/secrets/github_app_key
+  HARNESS_EMBEDDING_API_KEY_PATH: /run/secrets/embedding_api_key
+  HARNESS_REVIEW_MODE: ${HARNESS_REVIEW_MODE:-shadow}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
 
 services:
   postgres:
@@ -53,9 +58,17 @@ services:
     build: ../..
     command: ["worker"]
     environment: *harness-env
+    secrets: [github_app_key, embedding_api_key]
     depends_on:
       migrate:
         condition: service_completed_successfully
 
 volumes:
   pgdata:
+
+# Files in deploy/docker-compose/secrets/ (git-ignored). Never commit them.
+secrets:
+  github_app_key:
+    file: ./secrets/github-app.pem
+  embedding_api_key:
+    file: ./secrets/embedding-api-key

@@ -11,6 +11,7 @@ from harness import spend
 from harness.api.app import create_app
 from harness.worker import Worker
 from tests import fixtures as fx
+from tests.fakes import FakeGitHub, make_services
 
 ADMIN = {"Authorization": "Bearer admin-token"}
 
@@ -53,20 +54,25 @@ async def test_previous_secret_accepted(client):
     assert r.json()["outcome"] == "installation:created"
 
 
-async def test_exit_criterion_pr_opened_to_completed_review(client, conn, pool, settings):
+async def test_exit_criterion_pr_opened_to_completed_review(client, conn, pool, settings,
+                                                            local_repo):
     """M0 exit: pull_request.opened -> review job -> worker claims and completes it."""
+    base = local_repo.commit({"app.py": "def f():\n    return 1\n"}, "base")
+    head = local_repo.commit({"app.py": "def f():\n    return 2\n"}, "change")
+    services = make_services({"acme/widgets": local_repo})
     r = await send(client, fx.installation_created(), event="installation", delivery="d1")
     assert r.status_code == 200
     assert [x["kind"] for x in await rows(conn, "SELECT kind FROM jobs")] == ["repo_backfill"]
 
-    r = await send(client, fx.pull_request("opened"), event="pull_request", delivery="d2")
+    opened = fx.pull_request("opened", head=head, base=base)
+    r = await send(client, opened, event="pull_request", delivery="d2")
     assert r.json()["outcome"] == "review:enqueued"
 
     # Duplicate delivery is acknowledged and ignored.
-    r = await send(client, fx.pull_request("opened"), event="pull_request", delivery="d2")
+    r = await send(client, opened, event="pull_request", delivery="d2")
     assert r.json()["outcome"] == "duplicate"
 
-    worker = Worker(pool, settings)
+    worker = Worker(pool, settings, services=services)
     assert await worker.run_once()  # review first (priority 10)
     assert await worker.run_once()  # then the backfill
     assert not await worker.run_once()
@@ -75,10 +81,11 @@ async def test_exit_criterion_pr_opened_to_completed_review(client, conn, pool, 
     assert jobs == [{"kind": "review", "status": "done", "attempts": 1},
                     {"kind": "repo_backfill", "status": "done", "attempts": 1}]
     pr = (await rows(conn, "SELECT status, last_reviewed_sha FROM pull_requests"))[0]
-    assert pr == {"status": "completed", "last_reviewed_sha": "abc123"}
+    assert pr == {"status": "completed", "last_reviewed_sha": head}
 
     # Same head again: the gate ignores it.
-    r = await send(client, fx.pull_request("synchronize"), event="pull_request", delivery="d3")
+    r = await send(client, fx.pull_request("synchronize", head=head, base=base),
+                   event="pull_request", delivery="d3")
     assert r.json()["outcome"] == "gate:already_reviewed"
 
 
@@ -149,13 +156,15 @@ async def test_spend_ceiling_skips_review(client, conn, pool, settings):
     await spend.record_usage(pool, settings, installation_id=1, model="m",
                              usage=spend.Usage(output_tokens=1_000_000))  # $15 > $10 ceiling
     await send(client, fx.pull_request("opened"), event="pull_request", delivery="d2")
-    worker = Worker(pool, settings)
+    gh = FakeGitHub()
+    worker = Worker(pool, settings, services=make_services({}, github=gh))
     await worker.run_once()  # review
     pr = (await rows(conn, "SELECT status, error FROM pull_requests"))[0]
     assert pr == {"status": "skipped", "error": "spend_ceiling"}
     usage = (await rows(conn, "SELECT spend_usd, ceiling_notified_at FROM"
                               " installation_usage_monthly"))[0]
     assert usage["spend_usd"] == Decimal("15") and usage["ceiling_notified_at"] is not None
+    assert len(gh.issue_comments) == 1  # one notice per month
 
     await worker.run_once()  # backfill is deferred to next month without using an attempt
     job = (await rows(conn, "SELECT status, attempts, run_at FROM jobs"

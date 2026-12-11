@@ -9,6 +9,8 @@ from datetime import timedelta
 
 from psycopg_pool import AsyncConnectionPool
 
+from harness import feedback
+from harness.agents.wiki import agent as wiki_agent
 from harness.config import Settings
 from harness.github.app import RateLimited
 from harness.jobs import queue
@@ -20,14 +22,18 @@ log = logging.getLogger(__name__)
 # Advisory lock ids for maintenance loops (§5.5).
 LOCK_REAPER = 0x68_0001
 LOCK_RETENTION = 0x68_0002
+LOCK_REACTIONS = 0x68_0003
+LOCK_WIKI_FEEDBACK = 0x68_0004
 
 
 class Worker:
     def __init__(self, pool: AsyncConnectionPool, settings: Settings,
-                 handlers: dict[str, Handler] | None = None):
+                 handlers: dict[str, Handler] | None = None, services=None):
         self.pool = pool
         self.settings = settings
         self.handlers = handlers if handlers is not None else HANDLERS
+        self.services = services
+        self.poller = feedback.ReactionsPoller(pool, settings, services) if services else None
         self._stop = asyncio.Event()
 
     def stop(self) -> None:
@@ -42,7 +48,13 @@ class Worker:
         tasks += [
             asyncio.create_task(self._periodic(LOCK_REAPER, 60, self.reap)),
             asyncio.create_task(self._periodic(LOCK_RETENTION, 3600, self.prune)),
+            asyncio.create_task(self._periodic(LOCK_WIKI_FEEDBACK,
+                                               self.settings.wiki_feedback_interval_s,
+                                               self.aggregate_wiki_feedback)),
         ]
+        if self.poller is not None:
+            tasks.append(asyncio.create_task(self._periodic_unlocked_tx(
+                LOCK_REACTIONS, self.settings.reactions_poll_interval_s, self.poller.run)))
         await self._stop.wait()
         for t in tasks:
             t.cancel()
@@ -76,7 +88,8 @@ class Worker:
         extra = {"job_id": job.id, "kind": job.kind, "installation_id": job.installation_id,
                  "attempt": job.attempts}
         handler = self.handlers.get(job.kind)
-        ctx = JobContext(pool=self.pool, settings=self.settings, job=job)
+        ctx = JobContext(pool=self.pool, settings=self.settings, job=job,
+                         services=self.services)
         if handler is None:
             await self._fenced(queue.fail, job, f"no handler for kind {job.kind}")
             log.error("no handler for job kind", extra=extra)
@@ -157,6 +170,28 @@ class Worker:
                 log.exception("maintenance loop error", extra={"lock_id": lock_id})
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), interval_s)
+
+    async def _periodic_unlocked_tx(self, lock_id: int, interval_s: float, fn) -> None:
+        """Like :meth:`_periodic`, but for loops that call GitHub: a session-level lock,
+        and no transaction held open across network calls."""
+        while not self._stop.is_set():
+            try:
+                async with self.pool.connection() as conn:
+                    cur = await conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (lock_id,))
+                    if (await cur.fetchone())["ok"]:
+                        try:
+                            await fn()
+                        finally:
+                            await conn.execute("SELECT pg_advisory_unlock(%s)", (lock_id,))
+            except Exception:
+                log.exception("maintenance loop error", extra={"lock_id": lock_id})
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), interval_s)
+
+    async def aggregate_wiki_feedback(self, conn) -> None:
+        n = await wiki_agent.aggregate_feedback(conn)
+        if n:
+            log.info("wiki feedback applied", extra={"count": n})
 
     async def reap(self, conn) -> None:
         n = await queue.reap_stale(conn, lease_timeout=timedelta(

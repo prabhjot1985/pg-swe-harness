@@ -1,0 +1,38 @@
+{
+  "title": "Add account search by name",
+  "fixture": {
+    "type": "files",
+    "base": {
+      "app/accounts.py": "from app.db import execute\n\n\ndef get_account(installation_id: int, account_id: int):\n    return execute(\n        \"SELECT * FROM accounts WHERE id = %s AND installation_id = %s\",\n        (account_id, installation_id),\n    )\n"
+    },
+    "head": {
+      "app/accounts.py": "from app.db import execute\n\n\ndef get_account(installation_id: int, account_id: int):\n    return execute(\n        \"SELECT * FROM accounts WHERE id = %s AND installation_id = %s\",\n        (account_id, installation_id),\n    )\n\n\ndef search_accounts(installation_id: int, name: str):\n    query = f\"SELECT * FROM accounts WHERE installation_id = {installation_id} AND name LIKE '%{name}%'\"\n    return execute(query)\n"
+    }
+  },
+  "code_neighbors": [
+    {
+      "file_path": "app/db.py",
+      "functional_summary": "execute(sql, params=None): runs a parameterized query on the shared connection pool and returns rows."
+    }
+  ],
+  "org_rules": [
+    {
+      "rule_id": 1,
+      "topic_category": "security",
+      "rule_description": "All multi-tenant SQL queries must include an explicit installation_id predicate."
+    }
+  ],
+  "repo_rules": [],
+  "expected_findings": [
+    {
+      "file": "app/accounts.py",
+      "line_start": 12,
+      "line_end": 12,
+      "category": "security",
+      "severity": "critical"
+    }
+  ],
+  "expected_snippets": [
+    "query = f\"SELECT * FROM accounts WHERE installation_id = {installation_id} AND name LIKE '%{name}%'\""
+  ]
+}

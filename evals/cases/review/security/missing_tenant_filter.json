@@ -1,0 +1,38 @@
+{
+  "title": "Allow renaming accounts",
+  "fixture": {
+    "type": "files",
+    "base": {
+      "app/accounts.py": "from app.db import execute\n\n\ndef get_account(installation_id: int, account_id: int):\n    return execute(\n        \"SELECT * FROM accounts WHERE id = %s AND installation_id = %s\",\n        (account_id, installation_id),\n    )\n"
+    },
+    "head": {
+      "app/accounts.py": "from app.db import execute\n\n\ndef get_account(installation_id: int, account_id: int):\n    return execute(\n        \"SELECT * FROM accounts WHERE id = %s AND installation_id = %s\",\n        (account_id, installation_id),\n    )\n\n\ndef rename_account(installation_id: int, account_id: int, new_name: str):\n    return execute(\n        \"UPDATE accounts SET name = %s WHERE id = %s\",\n        (new_name, account_id),\n    )\n"
+    }
+  },
+  "code_neighbors": [
+    {
+      "file_path": "app/db.py",
+      "functional_summary": "execute(sql, params=None): runs a parameterized query on the shared connection pool and returns rows."
+    }
+  ],
+  "org_rules": [
+    {
+      "rule_id": 1,
+      "topic_category": "security",
+      "rule_description": "All multi-tenant SQL queries must include an explicit installation_id predicate."
+    }
+  ],
+  "repo_rules": [],
+  "expected_findings": [
+    {
+      "file": "app/accounts.py",
+      "line_start": 13,
+      "line_end": 13,
+      "category": "security",
+      "severity": "high"
+    }
+  ],
+  "expected_snippets": [
+    "\"UPDATE accounts SET name = %s WHERE id = %s\","
+  ]
+}

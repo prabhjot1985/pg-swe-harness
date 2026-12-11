@@ -1,0 +1,27 @@
+{
+  "title": "Simplify Last",
+  "fixture": {
+    "type": "files",
+    "base": {
+      "queue/last.go": "package queue\n\nfunc Last(xs []int) (int, bool) {\n\tif len(xs) == 0 {\n\t\treturn 0, false\n\t}\n\treturn xs[len(xs)-1], true\n}\n"
+    },
+    "head": {
+      "queue/last.go": "package queue\n\nfunc Last(xs []int) (int, bool) {\n\tif len(xs) == 0 {\n\t\treturn 0, false\n\t}\n\treturn xs[len(xs)], true\n}\n"
+    }
+  },
+  "code_neighbors": [],
+  "org_rules": [],
+  "repo_rules": [],
+  "expected_findings": [
+    {
+      "file": "queue/last.go",
+      "line_start": 7,
+      "line_end": 7,
+      "category": "logic",
+      "severity": "critical"
+    }
+  ],
+  "expected_snippets": [
+    "return xs[len(xs)], true"
+  ]
+}
