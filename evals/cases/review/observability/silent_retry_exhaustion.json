@@ -1,0 +1,27 @@
+{
+  "title": "Retry invoice sync on transient errors",
+  "fixture": {
+    "type": "files",
+    "base": {
+      "app/jobs/sync.py": "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef sync_invoices(client, ledger, job_id: str) -> None:\n    invoices = client.fetch_invoices()\n    ledger.apply(invoices)\n    log.info(\"invoices synced\", extra={\"job_id\": job_id, \"count\": len(invoices)})\n"
+    },
+    "head": {
+      "app/jobs/sync.py": "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef sync_invoices(client, ledger, job_id: str) -> None:\n    for attempt in range(3):\n        try:\n            invoices = client.fetch_invoices()\n            break\n        except TimeoutError:\n            continue\n    else:\n        return\n    ledger.apply(invoices)\n    log.info(\"invoices synced\", extra={\"job_id\": job_id, \"count\": len(invoices)})\n"
+    }
+  },
+  "code_neighbors": [],
+  "org_rules": [],
+  "repo_rules": [],
+  "expected_findings": [
+    {
+      "file": "app/jobs/sync.py",
+      "line_start": 13,
+      "line_end": 14,
+      "category": "observability",
+      "severity": "medium"
+    }
+  ],
+  "expected_snippets": [
+    "    else:\n        return"
+  ]
+}

@@ -23,7 +23,7 @@ TEST_DSN = os.environ.get("HARNESS_TEST_DATABASE_URL")
 TABLES = [
     "jobs", "webhook_deliveries", "installation_usage_monthly", "finding_feedback", "reviews",
     "pull_requests", "agent_code_embeddings", "agent_wiki_knowledge", "repositories",
-    "installations", "eval_runs", "eval_cases",
+    "installations", "eval_runs", "eval_cases", "agent_wiki_candidates",
 ]
 
 
@@ -46,12 +46,24 @@ def settings(dsn: str) -> Settings:
         webhook_secret_previous="old-secret",
         admin_token="admin-token",
         pricing={"m": ModelPrice(input=Decimal("3"), cached_input=Decimal("0.3"),
-                                 output=Decimal("15"), embedding=Decimal("0.02"))},
+                                 output=Decimal("15"), embedding=Decimal("0.02")),
+                 "text-embedding-3-small": ModelPrice(embedding=Decimal("0.02"))},
+        review_model="m",
+        summary_model="m",
+        github_app_slug="harness",
+        review_mode="live",
         spend_default_ceiling_usd=Decimal("10"),
         spend_max_ceiling_usd=Decimal("100"),
         worker_id="test-worker",
         heartbeat_s=1,
     )
+
+
+@pytest.fixture
+def local_repo(tmp_path):
+    from tests.fakes import LocalRepo
+
+    return LocalRepo(tmp_path / "origin")
 
 
 @pytest.fixture

@@ -248,6 +248,17 @@ async def heartbeat(conn: AsyncConnection, job: Job) -> None:
         raise LeaseLost(job.id)
 
 
+async def save_payload(conn: AsyncConnection, job: Job, payload: dict[str, Any]) -> None:
+    """Checkpoint a running job's payload (e.g. a backfill cursor), fenced."""
+    cur = await conn.execute(
+        "UPDATE jobs SET payload = %s WHERE id = %s AND lock_token = %s AND status = 'running'",
+        (Jsonb(payload), job.id, job.lock_token),
+    )
+    if cur.rowcount == 0:
+        raise LeaseLost(job.id)
+    job.payload = payload
+
+
 async def complete(conn: AsyncConnection, job: Job) -> None:
     cur = await conn.execute(
         "UPDATE jobs SET status = 'done', finished_at = now(), locked_at = NULL"

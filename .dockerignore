@@ -8,3 +8,4 @@
 *.pem
 *.key
 BUILD_PLAN.md
+**/secrets
