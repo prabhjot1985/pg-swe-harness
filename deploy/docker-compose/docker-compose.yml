@@ -1,5 +1,5 @@
 # Local stack: Postgres + pgvector, migrations, API and one worker.
-#   cp deploy/docker-compose/.env.example deploy/docker-compose/.env
+#   cp deploy/docker-compose/env.example deploy/docker-compose/.env
 #   docker compose -f deploy/docker-compose/docker-compose.yml up --build
 name: pg-swe-harness
 

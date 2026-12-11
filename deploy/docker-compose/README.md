@@ -3,7 +3,7 @@
 Brings up Postgres + pgvector, runs migrations, then starts the API (port 8080) and one worker.
 
 ```sh
-cp deploy/docker-compose/.env.example deploy/docker-compose/.env   # set the secrets
+cp deploy/docker-compose/env.example deploy/docker-compose/.env   # set the secrets
 docker compose -f deploy/docker-compose/docker-compose.yml up --build
 ```
 
