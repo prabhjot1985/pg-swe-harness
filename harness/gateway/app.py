@@ -10,7 +10,8 @@ at most its input cost.
 Routes (base URLs the runners are given):
 
 * ``/anthropic/v1/messages`` (+ ``count_tokens``, ``models``): ``ANTHROPIC_BASE_URL``
-* ``/openai/v1/responses`` and ``/openai/v1/chat/completions``: ``OPENAI_BASE_URL``
+* ``/openai/v1/responses``, ``/openai/v1/chat/completions``, ``/openai/v1/models``:
+  ``OPENAI_BASE_URL``
 * ``/gemini/v1beta/models/{model}:generateContent`` (+ ``:streamGenerateContent``,
   ``:countTokens``, ``models``): ``GOOGLE_GEMINI_BASE_URL``
 """
@@ -54,7 +55,11 @@ class Admitted:
 
 def _key(path: str | None, env: str) -> str:
     if path:
-        return Path(path).read_text().strip()
+        p = Path(path)
+        if p.is_file():
+            val = p.read_text().strip()
+            if val:
+                return val
     return os.environ.get(env, "")
 
 
@@ -346,7 +351,7 @@ def _collect_usage(provider: str, event: dict, usage: dict) -> None:
         if event.get("modelVersion"):
             usage["_model"] = event["modelVersion"]
         return
-    if event.get("type") == "response.completed":  # Responses API
+    if event.get("type") in ("response.completed", "response.incomplete"):  # Responses API
         response = event.get("response") or {}
         usage.update(response.get("usage") or {})
         usage["_model"] = response.get("model")
@@ -415,6 +420,11 @@ def create_gateway(settings: Settings | None = None, *, pool=None,
     async def chat(request: Request) -> Response:
         return await gw.forward(request, provider="openai", upstream_path="/chat/completions",
                                 metered=True)
+
+    @app.get("/openai/v1/models")
+    async def openai_models(request: Request) -> Response:
+        return await gw.forward(request, provider="openai", upstream_path="/models",
+                                metered=False)
 
     @app.post("/gemini/v1beta/models/{model_action:path}")
     async def gemini_action(request: Request, model_action: str) -> Response:

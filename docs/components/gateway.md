@@ -22,7 +22,7 @@ Gateway.forward()
 
 - **Routes (`create_gateway`):**
   - **Anthropic:** `POST /anthropic/v1/messages` (metered), `POST /anthropic/v1/messages/count_tokens`, `GET /anthropic/v1/models`.
-  - **OpenAI:** `POST /openai/v1/responses`, `POST /openai/v1/chat/completions` (forces `stream_options.include_usage = true` when streaming).
+  - **OpenAI:** `POST /openai/v1/responses`, `POST /openai/v1/chat/completions` (forces `stream_options.include_usage = true` when streaming), `GET /openai/v1/models` (unmetered); meters both `response.completed` and `response.incomplete` SSE events.
   - **Gemini:** `POST /gemini/v1beta/models/{model}:generateContent` (metered), `:streamGenerateContent` (metered SSE), `:countTokens` (unmetered), `GET /gemini/v1beta/models*`. `_parse_gemini_action` rejects unknown actions or path traversal (`/` / `..`).
 - **Admission & budget capping (`Gateway.admit`, `Gateway.cap_output`):**
   - `remaining = min(run.budget_usd - run.cost_usd, tenant_ceiling_usd - tenant_spend_usd)`.

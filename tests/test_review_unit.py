@@ -33,6 +33,7 @@ from harness.llm import (
     GeminiEmbedder,
     HttpEmbedder,
     LLMError,
+    OpenAIChat,
     RoutingChat,
     build_models,
 )
@@ -451,7 +452,7 @@ async def test_gemini_embedder_batches_and_dimension_check():
         await bad_emb.embed(["hello"])
 
 
-async def test_routing_chat_and_build_models(monkeypatch):
+async def test_routing_chat_and_build_models(monkeypatch, tmp_path):
     seen = []
 
     class _StubModel:
@@ -466,16 +467,26 @@ async def test_routing_chat_and_build_models(monkeypatch):
         default_provider="gemini",
         anthropic_factory=lambda: _StubModel("anthropic"),
         gemini_factory=lambda: _StubModel("gemini"),
+        openai_factory=lambda: _StubModel("openai"),
     )
     await router.complete(ChatRequest(model="claude-opus-5-5", system_blocks=[], user="u",
                                       schema={}))
     await router.complete(ChatRequest(model="gemini-2.5-pro", system_blocks=[], user="u",
+                                      schema={}))
+    await router.complete(ChatRequest(model="gpt-5.3-codex", system_blocks=[], user="u",
+                                      schema={}))
+    await router.complete(ChatRequest(model="gpt-5.1-codex-mini", system_blocks=[], user="u",
+                                      schema={}))
+    await router.complete(ChatRequest(model="codex-mini-latest", system_blocks=[], user="u",
                                       schema={}))
     await router.complete(ChatRequest(model="custom-model", system_blocks=[], user="u",
                                       schema={}))
     assert seen == [
         ("anthropic", "claude-opus-5-5"),
         ("gemini", "gemini-2.5-pro"),
+        ("openai", "gpt-5.3-codex"),
+        ("openai", "gpt-5.1-codex-mini"),
+        ("openai", "codex-mini-latest"),
         ("gemini", "custom-model"),
     ]
 
@@ -484,3 +495,125 @@ async def test_routing_chat_and_build_models(monkeypatch):
     assert isinstance(chat_g, RoutingChat) and isinstance(emb_g, GeminiEmbedder)
     _, emb_o = build_models(Settings(llm_provider="anthropic"))
     assert isinstance(emb_o, HttpEmbedder)
+
+    empty_secret = tmp_path / "embedding-api-key"
+    empty_secret.write_text("")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")
+    chat_o, emb_openai = build_models(
+        Settings(llm_provider="openai", embedding_api_key_path=str(empty_secret))
+    )
+    assert isinstance(chat_o, RoutingChat) and isinstance(emb_openai, HttpEmbedder)
+    assert emb_openai._key == "sk-openai-test"
+
+
+def test_settings_openai_preset_and_overrides(monkeypatch):
+    s = Settings(llm_provider="openai")
+    assert s.review_model == "gpt-5.3-codex"
+    assert s.summary_model == "gpt-5.1-codex-mini"
+    assert s.agent_runner == "codex"
+    assert s.agent_model == "gpt-5.3-codex"
+    assert s.embedding_model == "text-embedding-3-small"
+    assert s.effective_embedding_provider == "openai"
+    for codex_model in (
+        "gpt-5.3-codex",
+        "gpt-5.2-codex",
+        "gpt-5.1-codex",
+        "gpt-5.1-codex-max",
+        "gpt-5.1-codex-mini",
+        "gpt-5-codex",
+        "codex-mini-latest",
+    ):
+        assert codex_model in s.pricing
+
+    custom = Settings(
+        llm_provider="openai",
+        review_model="gpt-5.2-codex",
+        summary_model="gpt-5.1-codex-mini",
+        agent_runner="codex",
+        agent_model="gpt-5.1-codex-max",
+    )
+    assert custom.review_model == "gpt-5.2-codex"
+    assert custom.agent_model == "gpt-5.1-codex-max"
+
+    monkeypatch.setenv("HARNESS_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("HARNESS_REVIEW_MODEL", "")
+    monkeypatch.setenv("HARNESS_AGENT_MODEL", "")
+    monkeypatch.setenv("HARNESS_AGENT_RUNNER", "")
+    from_env = Settings()
+    assert from_env.review_model == "gpt-5.3-codex"
+    assert from_env.agent_model == "gpt-5.3-codex"
+    assert from_env.agent_runner == "codex"
+
+
+async def test_openai_chat_request_usage_and_errors():
+    import json
+
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.url.path, req.headers.get("authorization"), json.loads(req.content)))
+        return httpx.Response(200, json={
+            "status": "completed",
+            "model": "gpt-5.3-codex-2026-01-15",
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": '{"ok": true}'}],
+            }],
+            "usage": {
+                "input_tokens": 1000,
+                "input_tokens_details": {"cached_tokens": 800},
+                "output_tokens": 25,
+                "output_tokens_details": {"reasoning_tokens": 10},
+            },
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    chat = OpenAIChat(api_key="sk-test", client=client)
+    req = ChatRequest(model="gpt-5.3-codex", system_blocks=["rubric", "", "repo"],
+                      user="diff", schema={"type": "object", "additionalProperties": False},
+                      max_tokens=4096, effort="high")
+    result = await chat.complete(req)
+    path, auth, body = seen[0]
+    assert path == "/v1/responses"
+    assert auth == "Bearer sk-test"
+    assert body["model"] == "gpt-5.3-codex"
+    assert body["instructions"] == "rubric\n\nrepo"
+    assert body["input"] == "diff"
+    assert body["max_output_tokens"] == 4096
+    assert body["reasoning"] == {"effort": "high"}
+    assert body["text"]["format"] == {
+        "type": "json_schema",
+        "name": "harness_output",
+        "strict": True,
+        "schema": {"type": "object", "additionalProperties": False},
+    }
+    assert result.data == {"ok": True}
+    assert result.model == "gpt-5.3-codex-2026-01-15"
+    assert (result.usage.input_tokens, result.usage.cached_input_tokens,
+            result.usage.output_tokens, result.usage.thinking_tokens) == (1000, 800, 25, 10)
+
+    def _err_chat(payload: dict) -> OpenAIChat:
+        c = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json=payload)))
+        return OpenAIChat(api_key="sk-test", client=c)
+
+    with pytest.raises(LLMError, match="failed"):
+        await _err_chat({"status": "failed", "error": {"message": "boom"}}).complete(req)
+    with pytest.raises(LLMError, match="truncated"):
+        await _err_chat({"status": "incomplete",
+                         "incomplete_details": {"reason": "max_output_tokens"}}).complete(req)
+    with pytest.raises(LLMError, match="refused"):
+        await _err_chat({"status": "incomplete",
+                         "incomplete_details": {"reason": "content_filter"}}).complete(req)
+    with pytest.raises(LLMError, match="refused"):
+        await _err_chat({"status": "completed", "output": [{
+            "type": "message",
+            "content": [{"type": "refusal", "refusal": "no"}],
+        }]}).complete(req)
+    with pytest.raises(LLMError, match="invalid JSON"):
+        await _err_chat({"status": "completed", "output": [{
+            "type": "message",
+            "content": [{"type": "output_text", "text": "nope"}],
+        }]}).complete(req)
+    with pytest.raises(LLMError, match="OPENAI_API_KEY"):
+        await OpenAIChat(api_key="").complete(req)

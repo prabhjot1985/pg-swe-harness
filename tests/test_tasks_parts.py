@@ -20,7 +20,7 @@ from harness import tenant_settings
 from harness.config import Settings
 from harness.evals import tasks as task_evals
 from harness.gateway import egress
-from harness.gateway.app import create_gateway
+from harness.gateway.app import _collect_usage, create_gateway, usage_openai
 from harness.jobs.queue import merge_task_start
 from harness.sandbox import entrypoint
 from harness.sandbox.runners import ClaudeCode, Codex, Gemini
@@ -178,7 +178,16 @@ def test_runner_parsing(tmp_path):
                          "prompt": "fix", "model": "gemini-2.5-pro", "max_turns": 10,
                          "remaining_s": 60})()
     assert ClaudeCode().env(req)["ANTHROPIC_BASE_URL"] == "http://gw:8090/anthropic"
-    assert Codex().env(req)["OPENAI_BASE_URL"] == "http://gw:8090/openai/v1"
+    codex = Codex()
+    codex_env = codex.env(req)
+    assert codex_env["OPENAI_BASE_URL"] == "http://gw:8090/openai/v1"
+    assert codex_env["OPENAI_API_KEY"] == "tok"
+    assert codex_env["CODEX_API_KEY"] == "tok"
+    codex_cmd = codex.command(req)
+    assert codex_cmd[:2] == ["codex", "exec"] and "--sandbox" in codex_cmd
+    codex_resume = codex.command(req, resume=True)
+    assert codex_resume[:4] == ["codex", "exec", "resume", "--last"]
+    assert "--sandbox" not in codex_resume and "--model" in codex_resume
     g = Gemini()
     assert g.env(req)["GEMINI_API_KEY"] == "tok"
     assert g.env(req)["GOOGLE_GEMINI_BASE_URL"] == "http://gw:8090/gemini"
@@ -470,14 +479,68 @@ async def test_gateway_meters_caps_and_stops(settings, pool, conn):
     assert reason["failure_reason"] == "budget_exceeded"
 
 
+def test_gateway_openai_usage_helpers():
+    usage_done: dict = {}
+    _collect_usage("openai", {
+        "type": "response.completed",
+        "response": {
+            "model": "gpt-5.3-codex-2026-01-15",
+            "usage": {
+                "input_tokens": 120,
+                "input_tokens_details": {"cached_tokens": 80},
+                "output_tokens": 30,
+                "output_tokens_details": {"reasoning_tokens": 12},
+            },
+        },
+    }, usage_done)
+    assert usage_done["_model"] == "gpt-5.3-codex-2026-01-15"
+    parsed_done = usage_openai({k: v for k, v in usage_done.items() if k != "_model"})
+    assert (parsed_done.input_tokens, parsed_done.cached_input_tokens,
+            parsed_done.output_tokens, parsed_done.thinking_tokens) == (120, 80, 30, 12)
+
+    usage_inc: dict = {}
+    _collect_usage("openai", {
+        "type": "response.incomplete",
+        "response": {
+            "model": "gpt-5.1-codex-mini",
+            "usage": {"input_tokens": 50, "output_tokens": 10},
+        },
+    }, usage_inc)
+    assert usage_inc["_model"] == "gpt-5.1-codex-mini"
+    parsed_inc = usage_openai({k: v for k, v in usage_inc.items() if k != "_model"})
+    assert (parsed_inc.input_tokens, parsed_inc.output_tokens) == (50, 10)
+
+
 @pytest.mark.parametrize("path", ["/openai/v1/responses", "/openai/v1/chat/completions"])
 async def test_gateway_openai(settings, pool, conn, path):
+    from harness.config import ModelPrice
+
+    settings.pricing["gpt-5.3-codex"] = ModelPrice(
+        input=Decimal("1.75"), cached_input=Decimal("0.175"), output=Decimal("14.00"))
     os.environ.setdefault("OPENAI_API_KEY", "real-openai")
     await _make_run(conn, "tok2")
     seen = []
 
     def upstream(req: httpx.Request) -> httpx.Response:
-        seen.append((req.headers.get("authorization"), json.loads(req.content)))
+        if req.method == "GET" and req.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "gpt-5.3-codex"}]})
+        body = json.loads(req.content)
+        seen.append((req.headers.get("authorization"), body))
+        if body.get("stream") and "responses" in path:
+            events = [
+                {"type": "response.completed", "response": {
+                    "model": "gpt-5.3-codex-2026-01-15",
+                    "usage": {
+                        "input_tokens": 20,
+                        "input_tokens_details": {"cached_tokens": 10},
+                        "output_tokens": 5,
+                        "output_tokens_details": {"reasoning_tokens": 2},
+                    },
+                }},
+            ]
+            sse = "".join(f"data: {json.dumps(e)}\n\n" for e in events)
+            return httpx.Response(200, content=sse.encode(),
+                                  headers={"content-type": "text/event-stream"})
         usage = {"input_tokens": 10, "output_tokens": 2,
                  "input_tokens_details": {"cached_tokens": 4}} if "responses" in path else {
             "prompt_tokens": 10, "completion_tokens": 2,
@@ -490,12 +553,23 @@ async def test_gateway_openai(settings, pool, conn, path):
                                  base_url="http://gw") as c:
         r = await c.post(path, headers={"Authorization": "Bearer tok2"},
                          json={"model": "m", "max_tokens": 50})
-    assert r.status_code == 200
+        assert r.status_code == 200
+        models_resp = await c.get("/openai/v1/models", headers={"Authorization": "Bearer tok2"})
+        assert models_resp.status_code == 200
+        assert models_resp.json()["data"][0]["id"] == "gpt-5.3-codex"
+        if "responses" in path:
+            stream_resp = await c.post(
+                path, headers={"Authorization": "Bearer tok2"},
+                json={"model": "gpt-5.3-codex", "max_output_tokens": 50, "stream": True})
+            assert stream_resp.status_code == 200
     auth, body = seen[0]
     assert auth == f"Bearer {os.environ['OPENAI_API_KEY']}"
     assert "max_tokens" not in body or path.endswith("responses")
-    usage = (await (await conn.execute("SELECT token_usage FROM task_runs")).fetchall())[0]
-    assert usage["token_usage"]["cached_input"] == 4
+    row = (await (await conn.execute(
+        "SELECT token_usage, thinking_tokens FROM task_runs")).fetchall())[0]
+    assert row["token_usage"]["cached_input"] == (14 if "responses" in path else 4)
+    if "responses" in path:
+        assert row["thinking_tokens"] == 2
 
 
 async def test_gateway_gemini(settings, pool, conn):
