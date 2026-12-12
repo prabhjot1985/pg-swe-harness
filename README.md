@@ -179,28 +179,38 @@ Webhooks go to `POST http://localhost:8080/webhooks/github`; forward a GitHub Ap
 
 ### 3. Onboard a repository or project (without a UI)
 
-Until the Tenant Portal UI is built, GitHub is the developer interface and the Operator API (`curl` / `make`) handles setup:
+Until the Tenant Portal UI is built, there are two separate roles: **you (the operator)** run the harness and create the GitHub App once; **any repo owner / user** simply installs that App on their repository and assigns issues in GitHub.
 
-1. **Create and install the GitHub App:**
-   - In GitHub (**Settings → Developer settings → GitHub Apps → New GitHub App**), leave **Callback URL** blank, keep **Workflows** at *No access*, and copy the permissions and subscribed events from [`deploy/github-app-manifest.json`](./deploy/github-app-manifest.json).
-   - Set **Webhook URL** to a forwarder pointing at `http://localhost:8080/webhooks/github` — e.g. a [`smee.io`](https://smee.io) channel (`npx smee-client --url https://smee.io/<channel> --target http://localhost:8080/webhooks/github`) or `cloudflared` / `ngrok` (`https://<tunnel>/webhooks/github`) — and set **Webhook secret** to match `HARNESS_WEBHOOK_SECRET` in `deploy/docker-compose/.env`.
-   - Generate a private key, save it to `deploy/docker-compose/secrets/github-app.pem`, install the App on your target repo/org, and verify with `make doctor`.
-2. **Confirm installation & enable the repo:**
-   - Installing the App triggers an `installation.created` webhook and queues `repo_backfill`. Run `make status` to get your `installation_id` and see the synced repositories.
-   - Set `HARNESS_TASK_ENABLED=true` in `deploy/docker-compose/.env` (if not already set) and enable your repository via the Operator API:
+#### A. Operator setup (once per harness deployment)
+
+1. **Create the GitHub App once** (**GitHub Settings → Developer settings → GitHub Apps → New GitHub App**):
+   - Leave **Callback URL** blank and keep **Workflows** at *No access*.
+   - Copy permissions and subscribed events from [`deploy/github-app-manifest.json`](./deploy/github-app-manifest.json).
+   - If other GitHub users or organizations will install it on their repos, enable **Public** (**App settings → Advanced → Make public**).
+2. **Wire webhooks & start the harness:**
+   - Set **Webhook URL** to your HTTPS forwarder pointing at `http://localhost:8080/webhooks/github` — e.g. a [`smee.io`](https://smee.io) channel (`npx smee-client --url https://smee.io/<channel> --target http://localhost:8080/webhooks/github`) or `cloudflared` / `ngrok` (`https://<tunnel>/webhooks/github`) — and set **Webhook secret** to match `HARNESS_WEBHOOK_SECRET` in `deploy/docker-compose/.env`.
+   - Generate a private key and save it to `deploy/docker-compose/secrets/github-app.pem`.
+   - Start the stack (`make up`), keep your webhook forwarder running, and verify the App with `make doctor`.
+
+#### B. Repo owner / user onboarding (for each repo or project)
+
+1. **Install the App *(repo owner)*:**
+   - Open `https://github.com/apps/<your-app-slug>/installations/new` and select the repo(s) to onboard. The repo owner does **not** create a GitHub App or touch `.env` or Docker.
+   - GitHub automatically sends an `installation.created` webhook to the harness, records the tenant, and queues `repo_backfill`.
+2. **Enable tasks & reviews *(operator step until the Tenant Portal UI is built)*:**
+   - Run `make status` (or `make doctor`) to get the new `installation_id`. *(If the App was installed before `make up` and the webhook forwarder were running, open **GitHub App → Advanced → Recent Deliveries** and click **Redeliver** on the `installation` event.)*
+   - Ensure `HARNESS_TASK_ENABLED=true` in `deploy/docker-compose/.env`, then enable the repo via the Operator API:
      ```sh
      H="Authorization: Bearer $HARNESS_ADMIN_TOKEN"
      curl -X PUT -H "$H" -H 'Content-Type: application/json' \
        -d '{"review": {"mode": "live"}, "task": {"enabled_repos": ["owner/repo"], "max_usd_per_run": 3}}' \
        http://localhost:8080/admin/installations/<installation_id>/settings
      ```
-   - *(Optional, inside the target repo)*: add `.agentharness/config.yml` (`test_commands`, `lint_commands`, `sandbox_size`) and `.agentharness/setup.sh`; otherwise the sandbox auto-detects `pytest`, `npm test`, `go test`, `cargo test`, and `mvn test`.
-3. **Assign tasks:**
-   - **GitHub Issue:** add the `agent:ready` label, or comment `/agent` (or `/agent <instructions>`).
-   - **GitHub Projects v2:** move an issue item into a `Status` column named **`Agent Ready`** (the harness moves it to `In Progress` and `In Review` automatically).
-4. **Watch & control running tasks:**
-   - **In GitHub:** the issue label swaps to `agent:working`, the bot posts start/iteration/PR comments with test results and cost, and you can comment `/agent stop` or `/agent fix <details>`.
-   - **Locally / Operator API:** check runs and logs with `make logs S=worker`, `docker logs -f harness-run-<run_id>`, `GET /admin/tasks?installation_id=<id>&status=running`, `GET /admin/tasks/<task_id>?installation_id=<id>`, or `POST /admin/tasks/<task_id>/cancel?installation_id=<id>`.
+3. **Optional repo config *(repo owner)*:**
+   - Add `.agentharness/config.yml` (`test_commands`, `lint_commands`, `sandbox_size`) and `.agentharness/setup.sh` if the repo needs custom commands; otherwise `pytest`, `npm test`, `go test`, `cargo test`, and `mvn test` are auto-detected.
+4. **Assign & watch tasks:**
+   - **Repo owner (in GitHub):** add the `agent:ready` label or comment `/agent` (or `/agent <instructions>`) on an issue, or move an issue into an **`Agent Ready`** column on a GitHub Projects v2 board. The issue label swaps to `agent:working`, status comments and a draft PR appear with test results and cost, and `/agent stop` or `/agent fix <details>` control the run.
+   - **Operator (local / Operator API):** inspect or cancel runs with `GET /admin/tasks?installation_id=<id>&status=running`, `GET /admin/tasks/<task_id>?installation_id=<id>`, `POST /admin/tasks/<task_id>/cancel?installation_id=<id>`, `make logs S=worker`, or `docker logs -f harness-run-<run_id>`.
 
 ### 4. Iterate natively (optional)
 
