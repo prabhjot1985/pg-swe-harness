@@ -1,9 +1,23 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" class="dark" data-theme="obsidian">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>pg-swe-harness · Tenant Portal</title>
+    <script>
+      (function () {
+        try {
+          var valid = ["obsidian", "daylight", "midnight", "nord", "sunset"];
+          var saved = localStorage.getItem("pg-swe-harness.theme");
+          var theme = valid.indexOf(saved) !== -1 ? saved : "obsidian";
+          var root = document.documentElement;
+          root.dataset.theme = theme;
+          var isLight = theme === "daylight";
+          root.classList.toggle("dark", !isLight);
+          root.style.colorScheme = isLight ? "light" : "dark";
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="bg-zinc-950 text-zinc-100 antialiased selection:bg-emerald-500/30">
     <div id="root"></div>

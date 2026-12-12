@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Github, KeyRound, ShieldCheck } from "lucide-react";
 import { api } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { ThemeSwitcher } from "./ThemeSwitcher";
 
 export function SignIn() {
   const { me, config, reload } = useAuth();
@@ -27,7 +28,10 @@ export function SignIn() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-zinc-950 px-4">
+    <div className="relative flex min-h-screen items-center justify-center bg-zinc-950 px-4">
+      <div className="absolute top-4 right-4 w-44">
+        <ThemeSwitcher placement="down" />
+      </div>
       <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-8 shadow-2xl">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
@@ -43,7 +47,7 @@ export function SignIn() {
           {oauthEnabled && (
             <a
               href="/auth/github/login"
-              className="flex w-full items-center justify-center gap-2 rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-medium text-zinc-950 transition hover:bg-white"
+              className="flex w-full items-center justify-center gap-2 rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-medium text-zinc-950 transition hover:opacity-90"
             >
               <Github className="h-4 w-4" />
               Sign in with GitHub
