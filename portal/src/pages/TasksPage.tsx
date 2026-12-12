@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { ExternalLink, RefreshCw, RotateCcw, Square } from "lucide-react";
 import { api, fmtRelative, fmtUsd, TaskRow } from "../api/client";
 import { EmptyState } from "../components/EmptyState";
+import { Pagination } from "../components/Pagination";
 import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
 
@@ -21,15 +22,35 @@ const STATUSES = [
 
 const LIVE = new Set(["queued", "running", "awaiting_review", "iterating"]);
 const RETRYABLE = new Set(["failed", "cancelled", "pr_closed", "budget_exhausted"]);
+const PAGE_SIZE = 50;
 
 export function TasksPage() {
   const { selectedId } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [tasks, setTasks] = useState<TaskRow[]>([]);
-  const [statusFilter, setStatusFilter] = useState("");
-  const [repoSearch, setRepoSearch] = useState("");
+  const [total, setTotal] = useState(0);
+  const [statusFilter, setStatusFilter] = useState(() => searchParams.get("status") || "");
+  const [searchInput, setSearchInput] = useState(() => searchParams.get("q") || "");
+  const [debouncedQ, setDebouncedQ] = useState(() => searchParams.get("q") || "");
+  const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedQ(searchInput);
+      setOffset(0);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [searchInput]);
+
+  useEffect(() => {
+    const next = new URLSearchParams();
+    if (statusFilter) next.set("status", statusFilter);
+    if (debouncedQ) next.set("q", debouncedQ);
+    setSearchParams(next, { replace: true });
+  }, [statusFilter, debouncedQ, setSearchParams]);
 
   const load = useCallback(async () => {
     if (!selectedId) return;
@@ -38,14 +59,18 @@ export function TasksPage() {
     try {
       const res = await api.listTasks(selectedId, {
         status: statusFilter || undefined,
+        q: debouncedQ || undefined,
+        offset,
+        limit: PAGE_SIZE,
       });
       setTasks(res.tasks);
+      setTotal(res.total);
     } catch (err: any) {
       setError(err?.message || "Failed to load tasks");
     } finally {
       setLoading(false);
     }
-  }, [selectedId, statusFilter]);
+  }, [selectedId, statusFilter, debouncedQ, offset]);
 
   useEffect(() => {
     void load();
@@ -86,33 +111,30 @@ export function TasksPage() {
     );
   }
 
-  const filtered = tasks.filter(
-    (t) =>
-      !repoSearch.trim() ||
-      t.repo.toLowerCase().includes(repoSearch.trim().toLowerCase()) ||
-      t.title.toLowerCase().includes(repoSearch.trim().toLowerCase())
-  );
-
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold text-zinc-100">Live Runs & Tasks</h1>
           <p className="text-xs text-zinc-400">
-            Click any task to watch live sandbox heartbeats, logs, and token telemetry
+            Click any task to watch live sandbox heartbeats, logs, and token telemetry ({total}{" "}
+            matching)
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <input
             type="text"
-            value={repoSearch}
-            onChange={(e) => setRepoSearch(e.target.value)}
-            placeholder="Filter repo or title..."
-            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="Search repo, title, key, branch..."
+            className="w-56 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
           />
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
+            onChange={(e) => {
+              setStatusFilter(e.target.value);
+              setOffset(0);
+            }}
             className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
           >
             {STATUSES.map((s) => (
@@ -152,14 +174,14 @@ export function TasksPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-800">
-              {filtered.length === 0 ? (
+              {tasks.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="px-5 py-10 text-center text-zinc-500">
                     No tasks match the current filter.
                   </td>
                 </tr>
               ) : (
-                filtered.map((t) => (
+                tasks.map((t) => (
                   <tr key={t.id} className="hover:bg-zinc-800/30">
                     <td className="px-5 py-3">
                       <Link
@@ -249,6 +271,14 @@ export function TasksPage() {
           </table>
         </div>
       </div>
+
+      <Pagination
+        total={total}
+        offset={offset}
+        limit={PAGE_SIZE}
+        count={tasks.length}
+        onPageChange={setOffset}
+      />
     </div>
   );
 }

@@ -446,7 +446,15 @@ async def test_portal_workflows_end_to_end(app_client, conn):
     )
     assert dep_resp.status_code == 200
 
-    # 6. Shadow review labelling & promote-live preserves settings
+    # 6. PR reviews list & rerun + Shadow review labelling & promote-live preserves settings
+    pr_list = (await c.get("/api/portal/installations/1/reviews")).json()["reviews"]
+    assert len(pr_list) == 1 and pr_list[0]["pr_number"] == 7
+    assert len(pr_list[0]["findings"]) == 1
+    rerun = await c.post(
+        "/api/portal/installations/1/reviews/rerun", json={"repo_id": 100, "pr_number": 7}
+    )
+    assert rerun.status_code == 200 and rerun.json()["head_sha"] == "h7"
+
     shadow = (await c.get("/api/portal/installations/1/reviews/shadow")).json()["reviews"]
     assert len(shadow) == 1
     rv_id = shadow[0]["review_id"]
@@ -462,3 +470,66 @@ async def test_portal_workflows_end_to_end(app_client, conn):
     assert promoted.status_code == 200
     assert promoted.json()["settings"]["review"]["mode"] == "live"
     assert promoted.json()["settings"]["task"]["enabled_repos"] == ["org1/repo100"]
+
+
+async def test_portal_scale_pagination_search_bulk_and_broadcaster(app_client, conn):
+    from harness.api.sse import TaskBroadcaster
+
+    _, c = app_client
+    await make_installation(conn, 1)
+    await make_repo(conn, 100, 1)
+    for i in range(1, 5):
+        await conn.execute(
+            "INSERT INTO tasks (installation_id, repo_id, source, source_key, source_url,"
+            " requested_by, title, spec, status)"
+            " VALUES (1, 100, 'github_issue', %s, '', 'alice', %s, '{}', %s)",
+            (f"org1/repo100#{i}", f"Task item {i}" if i != 3 else "Special needle task",
+             "failed" if i == 4 else "queued"),
+        )
+        await make_pr(conn, repo_id=100, iid=1, number=10 + i, head=f"h{i}",
+                      status="failed" if i == 2 else "completed")
+    for j in range(1, 4):
+        await conn.execute(
+            "INSERT INTO jobs (installation_id, kind, priority, serial_key, payload, status)"
+            " VALUES (1, 'repo_backfill', 1, %s, '{}', 'dead')",
+            (f"dead:{j}",),
+        )
+    await conn.commit()
+
+    assert (await c.post("/auth/operator", json={"token": "admin-token"})).status_code == 200
+
+    # Overview window & attention counts
+    ov = (await c.get("/api/portal/installations/1/overview?window=7d")).json()
+    assert ov["window"] == "7d"
+    assert ov["attention"]["failed_reviews"] == 1
+    assert ov["attention"]["failed_tasks"] == 1
+    assert ov["attention"]["dead_jobs"] == 3
+
+    # Paginated + searched tasks
+    p1 = (await c.get("/api/portal/installations/1/tasks?limit=2&offset=0")).json()
+    assert p1["total"] == 4 and len(p1["tasks"]) == 2 and p1["has_more"] is True
+    p2 = (await c.get("/api/portal/installations/1/tasks?limit=2&offset=2")).json()
+    assert len(p2["tasks"]) == 2 and p2["has_more"] is False
+    q_tasks = (await c.get("/api/portal/installations/1/tasks?q=needle")).json()
+    assert q_tasks["total"] == 1 and q_tasks["tasks"][0]["title"] == "Special needle task"
+
+    # Paginated + searched PR reviews (by PR number and title)
+    rv_page = (await c.get("/api/portal/installations/1/reviews?limit=2&offset=0")).json()
+    assert rv_page["total"] == 4 and len(rv_page["reviews"]) == 2 and rv_page["has_more"] is True
+    rv_num = (await c.get("/api/portal/installations/1/reviews?q=%2312")).json()
+    assert rv_num["total"] == 1 and rv_num["reviews"][0]["pr_number"] == 12
+
+    # Bulk retry dead jobs & bulk reindex pending repos
+    bulk_retry = await c.post("/api/portal/installations/1/jobs/retry-dead")
+    assert bulk_retry.status_code == 200 and bulk_retry.json()["retried"] == 3
+    bulk_idx = await c.post("/api/portal/installations/1/repositories/reindex-pending")
+    assert bulk_idx.status_code == 200 and bulk_idx.json()["queued"] == 1
+
+    # Broadcaster in-memory wake-up
+    import asyncio
+
+    b = TaskBroadcaster("postgresql://unused")
+    waiter = asyncio.create_task(b.wait(99, wait_s=5.0))
+    await asyncio.sleep(0.01)
+    b.publish(99)
+    await waiter

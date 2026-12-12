@@ -19,6 +19,8 @@ export function OnboardingPage() {
   const [secrets, setSecrets] = useState<ProviderSecret[]>([]);
   const [editingRepo, setEditingRepo] = useState<string | null>(null);
   const [repoDraft, setRepoDraft] = useState<RepoOverride>({});
+  const [repoQuery, setRepoQuery] = useState("");
+  const [onlyEnabledRepos, setOnlyEnabledRepos] = useState(false);
   const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -274,22 +276,62 @@ export function OnboardingPage() {
         <>
           {/* Repository Checklist & Per-Repo Tiering */}
           <div className="rounded-xl border border-zinc-800 bg-zinc-900">
-            <div className="border-b border-zinc-800 px-5 py-3.5">
-              <h2 className="text-sm font-semibold text-zinc-100">
-                Repositories & Per-Repo Model Tiering
-              </h2>
-              <p className="text-xs text-zinc-400">
-                Toggle Task Orchestrator execution and optionally override review/coding models per
-                repository
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 px-5 py-3.5">
+              <div>
+                <h2 className="text-sm font-semibold text-zinc-100">
+                  Repositories & Per-Repo Model Tiering ({overview.repositories.length})
+                </h2>
+                <p className="text-xs text-zinc-400">
+                  Toggle Task Orchestrator execution and optionally override review/coding models per
+                  repository
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={repoQuery}
+                  onChange={(e) => setRepoQuery(e.target.value)}
+                  placeholder="Filter repositories..."
+                  className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+                />
+                <label className="flex items-center gap-1.5 text-xs text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={onlyEnabledRepos}
+                    onChange={(e) => setOnlyEnabledRepos(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-zinc-600 bg-zinc-950 text-emerald-500"
+                  />
+                  Tasks enabled only
+                </label>
+              </div>
             </div>
-            <div className="divide-y divide-zinc-800">
-              {overview.repositories.length === 0 ? (
+            <div className="max-h-[32rem] divide-y divide-zinc-800 overflow-y-auto">
+              {overview.repositories.filter((r) => {
+                if (onlyEnabledRepos && !r.task_enabled) return false;
+                if (
+                  repoQuery.trim() &&
+                  !r.full_name.toLowerCase().includes(repoQuery.trim().toLowerCase())
+                ) {
+                  return false;
+                }
+                return true;
+              }).length === 0 ? (
                 <div className="px-5 py-8 text-center text-xs text-zinc-500">
-                  No repositories synced for this installation yet.
+                  No repositories match the current filter.
                 </div>
               ) : (
-                overview.repositories.map((repo) => {
+                overview.repositories
+                  .filter((r) => {
+                    if (onlyEnabledRepos && !r.task_enabled) return false;
+                    if (
+                      repoQuery.trim() &&
+                      !r.full_name.toLowerCase().includes(repoQuery.trim().toLowerCase())
+                    ) {
+                      return false;
+                    }
+                    return true;
+                  })
+                  .map((repo) => {
                   const hasOverrides = Object.keys(repo.overrides || {}).length > 0;
                   return (
                     <div key={repo.id} className="px-5 py-3.5">

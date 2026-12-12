@@ -239,10 +239,25 @@ async def list_installations(request: Request, actor: PortalUser) -> dict[str, A
 # Overview, spend & health
 # ---------------------------------------------------------------------------
 
+_WINDOW_INTERVALS: dict[str, str | None] = {
+    "24h": "24 hours",
+    "7d": "7 days",
+    "30d": "30 days",
+    "all": None,
+}
+
+
 @router.get("/installations/{iid}/overview")
-async def installation_overview(request: Request, iid: int, actor: ScopedActor) -> dict[str, Any]:
+async def installation_overview(
+    request: Request,
+    iid: int,
+    actor: ScopedActor,
+    window: Literal["24h", "7d", "30d", "all"] = "30d",
+) -> dict[str, Any]:
     s: Settings = request.app.state.settings
     month = spend.month_start()
+    interval = _WINDOW_INTERVALS[window]
+    window_clause = f" AND created_at >= now() - interval '{interval}'" if interval else ""
     async with _pool(request).connection() as conn:
         inst = await (
             await conn.execute(
@@ -303,13 +318,13 @@ async def installation_overview(request: Request, iid: int, actor: ScopedActor) 
 
         review_stats = await (
             await conn.execute(
-                """
+                f"""
                 SELECT count(*) AS total_reviews,
                        count(DISTINCT pull_request_id) AS reviewed_prs,
                        count(*) FILTER (WHERE is_shadow) AS shadow_reviews,
                        count(*) FILTER (WHERE NOT is_shadow) AS live_reviews,
                        COALESCE(sum(cost_usd), 0) AS total_cost_usd
-                FROM reviews WHERE installation_id = %s
+                FROM reviews WHERE installation_id = %s{window_clause}
                 """,
                 (iid,),
             )
@@ -317,14 +332,14 @@ async def installation_overview(request: Request, iid: int, actor: ScopedActor) 
 
         task_stats = await (
             await conn.execute(
-                """
+                f"""
                 SELECT count(*) AS total_tasks,
                        count(*) FILTER (
                            WHERE status IN ('queued', 'running', 'awaiting_review', 'iterating')
                        ) AS active_tasks,
                        count(*) FILTER (WHERE status = 'pr_merged') AS merged_tasks,
                        COALESCE(sum(spend_usd), 0) AS total_cost_usd
-                FROM tasks WHERE installation_id = %s
+                FROM tasks WHERE installation_id = %s{window_clause}
                 """,
                 (iid,),
             )
@@ -332,7 +347,7 @@ async def installation_overview(request: Request, iid: int, actor: ScopedActor) 
 
         run_stats = await (
             await conn.execute(
-                """
+                f"""
                 SELECT count(*) AS total_runs,
                        count(*) FILTER (
                            WHERE status IN ('starting', 'running')
@@ -349,9 +364,26 @@ async def installation_overview(request: Request, iid: int, actor: ScopedActor) 
                        COALESCE(sum(thinking_tokens), 0) AS thinking_tokens,
                        COALESCE(sum((token_usage->>'calls')::bigint), 0) AS calls,
                        COALESCE(sum(cost_usd), 0) AS total_cost_usd
-                FROM task_runs WHERE installation_id = %s
+                FROM task_runs WHERE installation_id = %s{window_clause}
                 """,
                 (iid,),
+            )
+        ).fetchone()
+
+        attention = await (
+            await conn.execute(
+                """
+                SELECT
+                    (SELECT count(*) FROM pull_requests
+                     WHERE installation_id = %s AND status = 'failed') AS failed_reviews,
+                    (SELECT count(*) FROM tasks
+                     WHERE installation_id = %s
+                       AND status IN ('failed', 'budget_exhausted')) AS failed_tasks,
+                    (SELECT count(*) FROM task_runs
+                     WHERE installation_id = %s
+                       AND status IN ('starting', 'running')) AS active_sandboxes
+                """,
+                (iid, iid, iid),
             )
         ).fetchone()
 
@@ -388,6 +420,7 @@ async def installation_overview(request: Request, iid: int, actor: ScopedActor) 
         })
 
     return {
+        "window": window,
         "installation": {
             "id": inst["id"],
             "account_login": inst["account_login"],
@@ -395,6 +428,12 @@ async def installation_overview(request: Request, iid: int, actor: ScopedActor) 
             "status": inst["status"],
             "rate_limit_reset_at": inst["rate_limit_reset_at"],
             "last_webhook_at": inst["last_webhook_at"],
+        },
+        "attention": {
+            "failed_reviews": int(attention["failed_reviews"]),
+            "failed_tasks": int(attention["failed_tasks"]),
+            "active_sandboxes": int(attention["active_sandboxes"]),
+            "dead_jobs": int(queue_counts["dead"]),
         },
         "settings": overrides,
         "effective": _effective_snapshot(s, overrides),
@@ -599,6 +638,33 @@ async def reindex_repository(
     return {"job_id": job_id, "repo_id": repo_id, "embedding_status": "pending"}
 
 
+@router.post("/installations/{iid}/repositories/reindex-pending")
+async def reindex_pending_repositories(
+    request: Request, iid: int, actor: ScopedActor
+) -> dict[str, Any]:
+    queued = 0
+    async with _pool(request).connection() as conn, conn.transaction():
+        rows = await (
+            await conn.execute(
+                "SELECT id FROM repositories"
+                " WHERE installation_id = %s AND is_active AND embedding_status <> 'ready'"
+                " FOR UPDATE",
+                (iid,),
+            )
+        ).fetchall()
+        for r in rows:
+            await conn.execute(
+                "UPDATE repositories SET embedding_status = 'pending', updated_at = now()"
+                " WHERE id = %s",
+                (r["id"],),
+            )
+            await queue.enqueue(
+                conn, installation_id=iid, kind="repo_backfill", payload={"repo_id": r["id"]}
+            )
+            queued += 1
+    return {"queued": queued}
+
+
 @router.get("/installations/{iid}/jobs")
 async def list_jobs(
     request: Request,
@@ -606,23 +672,84 @@ async def list_jobs(
     actor: ScopedActor,
     status: admin_api.JobStatus = "dead",
     kind: str | None = None,
-    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict[str, Any]:
     clauses, params = ["installation_id = %s", "status = %s"], [iid, status]
     if kind is not None:
         clauses.append("kind = %s")
         params.append(kind)
-    params.append(limit)
+    where_sql = " AND ".join(clauses)
     async with _pool(request).connection() as conn:
+        total = (
+            await (await conn.execute(f"SELECT count(*) AS n FROM jobs WHERE {where_sql}", params))
+            .fetchone()
+        )["n"]
         cur = await conn.execute(
             f"""SELECT id, installation_id, kind, priority, serial_key, status, attempts,
                        max_attempts, run_at, locked_at, locked_by, last_error, finished_at,
                        created_at
-                FROM jobs WHERE {' AND '.join(clauses)}
-                ORDER BY created_at DESC LIMIT %s""",
-            params,
+                FROM jobs WHERE {where_sql}
+                ORDER BY id DESC LIMIT %s OFFSET %s""",
+            [*params, limit, offset],
         )
-        return {"jobs": await cur.fetchall()}
+        jobs = await cur.fetchall()
+    return {
+        "jobs": jobs,
+        "total": int(total),
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(jobs) < int(total),
+    }
+
+
+class BulkRetryDeadBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: str | None = None
+
+
+@router.post("/installations/{iid}/jobs/retry-dead")
+async def retry_dead_jobs(
+    request: Request,
+    iid: int,
+    actor: ScopedActor,
+    body: BulkRetryDeadBody | None = None,
+) -> dict[str, Any]:
+    clauses, params = ["installation_id = %s", "status = 'dead'"], [iid]
+    if body and body.kind:
+        clauses.append("kind = %s")
+        params.append(body.kind)
+    where_sql = " AND ".join(clauses)
+    retried = 0
+    async with _pool(request).connection() as conn, conn.transaction():
+        rows = await (
+            await conn.execute(
+                f"SELECT id, serial_key FROM jobs WHERE {where_sql} ORDER BY id FOR UPDATE",
+                params,
+            )
+        ).fetchall()
+        pending_keys: set[str] = set()
+        if any(r["serial_key"] for r in rows):
+            cur = await conn.execute(
+                "SELECT serial_key FROM jobs WHERE installation_id = %s AND status = 'pending'"
+                " AND serial_key IS NOT NULL",
+                (iid,),
+            )
+            pending_keys = {r["serial_key"] for r in await cur.fetchall()}
+        for r in rows:
+            skey = r["serial_key"]
+            if skey is not None:
+                if skey in pending_keys:
+                    continue
+                pending_keys.add(skey)
+            await conn.execute(
+                "UPDATE jobs SET status = 'pending', attempts = 0, run_at = now(),"
+                " lock_token = NULL, locked_at = NULL, locked_by = NULL,"
+                " last_error = NULL, finished_at = NULL WHERE id = %s",
+                (r["id"],),
+            )
+            retried += 1
+    return {"retried": retried}
 
 
 @router.post("/installations/{iid}/jobs/{job_id}/retry")
@@ -645,7 +772,9 @@ async def list_tasks(
     actor: ScopedActor,
     status: admin_api.TaskStatus | None = None,
     repo: str | None = None,
-    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    q: str | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict[str, Any]:
     clauses, params = ["t.installation_id = %s"], [iid]
     if status is not None:
@@ -654,8 +783,24 @@ async def list_tasks(
     if repo is not None:
         clauses.append("r.full_name = %s")
         params.append(repo)
-    params.append(limit)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        clauses.append(
+            "(t.title ILIKE %s OR r.full_name ILIKE %s OR t.source_key ILIKE %s"
+            " OR COALESCE(t.branch, '') ILIKE %s)"
+        )
+        params.extend([like, like, like, like])
+    where_sql = " AND ".join(clauses)
     async with _pool(request).connection() as conn:
+        total = (
+            await (
+                await conn.execute(
+                    f"SELECT count(*) AS n FROM tasks t"
+                    f" JOIN repositories r ON r.id = t.repo_id WHERE {where_sql}",
+                    params,
+                )
+            ).fetchone()
+        )["n"]
         cur = await conn.execute(
             f"""SELECT t.id, r.full_name AS repo, t.source, t.source_key, t.source_url,
                        t.requested_by, t.title, t.status, t.branch, t.pr_number, t.iterations,
@@ -670,9 +815,9 @@ async def list_tasks(
                     SELECT id, status, current_phase, runner, model, last_heartbeat_at, cost_usd
                     FROM task_runs tr WHERE tr.task_id = t.id ORDER BY tr.id DESC LIMIT 1
                 ) lr ON true
-                WHERE {' AND '.join(clauses)}
-                ORDER BY t.id DESC LIMIT %s""",
-            params,
+                WHERE {where_sql}
+                ORDER BY t.id DESC LIMIT %s OFFSET %s""",
+            [*params, limit, offset],
         )
         tasks = await cur.fetchall()
         cur = await conn.execute(
@@ -685,7 +830,14 @@ async def list_tasks(
             (iid,),
         )
         totals = await cur.fetchone()
-    return {"tasks": tasks, "runs": totals}
+    return {
+        "tasks": tasks,
+        "total": int(total),
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(tasks) < int(total),
+        "runs": totals,
+    }
 
 
 async def _load_task_detail(conn, iid: int, task_id: int) -> dict[str, Any] | None:
@@ -772,10 +924,11 @@ async def stream_task(
     if detail is None:
         raise HTTPException(404, "task not found")
 
+    broadcaster = getattr(request.app.state, "task_broadcaster", None)
+
     async def generate() -> AsyncIterator[bytes]:
         cursor = last_event_id
         last_digest = ""
-        ticks = 0
         while True:
             if await request.is_disconnected():
                 return
@@ -800,10 +953,11 @@ async def stream_task(
                 yield _sse_frame("run_event", ev, event_id=int(ev["id"]))
             if once:
                 return
-            ticks += 1
-            if ticks % 10 == 0:
+            if broadcaster is not None and broadcaster.listening:
+                await broadcaster.wait(task_id, wait_s=15.0)
                 yield b": keepalive\n\n"
-            await asyncio.sleep(1.5)
+            else:
+                await asyncio.sleep(1.5)
 
     return StreamingResponse(
         generate(),
@@ -904,15 +1058,30 @@ async def list_wiki_rules(
     repo_id: int | None = None,
     status: admin_api.RuleStatus | None = "active",
     flagged: bool = False,
-    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+    q: str | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> dict[str, Any]:
     min_conf = request.app.state.settings.wiki_min_confidence
     async with _pool(request).connection() as conn:
-        rules = await admin_api.list_rules_data(
-            conn, min_conf=min_conf, installation_id=iid, repo_id=repo_id,
-            status=status, flagged=flagged, limit=limit
+        rules, total = await admin_api.list_rules_data(
+            conn,
+            min_conf=min_conf,
+            installation_id=iid,
+            repo_id=repo_id,
+            status=status,
+            flagged=flagged,
+            q=q,
+            offset=offset,
+            limit=limit,
         )
-    return {"rules": rules}
+    return {
+        "rules": rules,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(rules) < total,
+    }
 
 
 @router.post("/installations/{iid}/wiki/rules")
@@ -971,8 +1140,107 @@ async def dismiss_wiki_candidate(
 
 
 # ---------------------------------------------------------------------------
-# Shadow Reviews
+# PR Reviews & Shadow Reviews
 # ---------------------------------------------------------------------------
+
+PRStatus = Literal["pending", "processing", "completed", "skipped", "failed", "closed"]
+
+
+class PortalRerunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    repo_id: int
+    pr_number: int
+
+
+@router.get("/installations/{iid}/reviews")
+async def list_pr_reviews(
+    request: Request,
+    iid: int,
+    actor: ScopedActor,
+    status: PRStatus | None = None,
+    repo: str | None = None,
+    q: str | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> dict[str, Any]:
+    clauses, params = ["p.installation_id = %s"], [iid]
+    if status is not None:
+        clauses.append("p.status = %s")
+        params.append(status)
+    if repo is not None:
+        clauses.append("r.full_name = %s")
+        params.append(repo)
+    if q and q.strip():
+        raw_q = q.strip()
+        num = raw_q.lstrip("#")
+        if num.isdigit():
+            clauses.append("(p.pr_number = %s OR p.title ILIKE %s OR r.full_name ILIKE %s)")
+            like = f"%{raw_q}%"
+            params.extend([int(num), like, like])
+        else:
+            like = f"%{raw_q}%"
+            clauses.append("(p.title ILIKE %s OR r.full_name ILIKE %s)")
+            params.extend([like, like])
+    where_sql = " AND ".join(clauses)
+    async with _pool(request).connection() as conn:
+        total = (
+            await (
+                await conn.execute(
+                    f"SELECT count(*) AS n FROM pull_requests p"
+                    f" JOIN repositories r ON r.id = p.repo_id WHERE {where_sql}",
+                    params,
+                )
+            ).fetchone()
+        )["n"]
+        cur = await conn.execute(
+            f"""
+            SELECT p.id AS pull_request_id, p.repo_id, r.full_name AS repo,
+                   p.pr_number, p.title, p.base_ref, p.status, p.head_sha,
+                   p.last_reviewed_sha, p.is_fork, p.is_draft, p.is_agent_authored,
+                   p.error, p.updated_at, p.created_at,
+                   rv.id AS review_id, rv.is_shadow, rv.model, rv.prompt_version,
+                   rv.cost_usd, rv.findings, rv.created_at AS reviewed_at,
+                   jb.id AS job_id, jb.status AS job_status, jb.attempts AS job_attempts,
+                   jb.max_attempts AS job_max_attempts, jb.last_error AS job_last_error
+            FROM pull_requests p
+            JOIN repositories r ON r.id = p.repo_id
+            LEFT JOIN LATERAL (
+                SELECT id, is_shadow, model, prompt_version, cost_usd, findings, created_at
+                FROM reviews WHERE pull_request_id = p.id
+                ORDER BY superseded ASC, id DESC LIMIT 1
+            ) rv ON true
+            LEFT JOIN LATERAL (
+                SELECT id, status, attempts, max_attempts, last_error
+                FROM jobs
+                WHERE installation_id = p.installation_id
+                  AND kind = 'review'
+                  AND serial_key = 'review:' || p.repo_id::text || ':' || p.pr_number::text
+                ORDER BY id DESC LIMIT 1
+            ) jb ON true
+            WHERE {where_sql}
+            ORDER BY p.updated_at DESC, p.id DESC LIMIT %s OFFSET %s
+            """,
+            [*params, limit, offset],
+        )
+        rows = await cur.fetchall()
+    return {
+        "reviews": rows,
+        "total": int(total),
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(rows) < int(total),
+    }
+
+
+@router.post("/installations/{iid}/reviews/rerun")
+async def rerun_pr_review(
+    request: Request, iid: int, actor: ScopedActor, body: PortalRerunRequest
+) -> dict[str, Any]:
+    async with _pool(request).connection() as conn, conn.transaction():
+        return await admin_api.rerun_review_in_db(
+            conn, installation_id=iid, repo_id=body.repo_id, pr_number=body.pr_number
+        )
+
 
 @router.get("/installations/{iid}/reviews/shadow")
 async def list_shadow_reviews(

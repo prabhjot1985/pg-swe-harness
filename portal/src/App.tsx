@@ -4,6 +4,7 @@ import { SignIn } from "./components/SignIn";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { DashboardPage } from "./pages/DashboardPage";
 import { OnboardingPage } from "./pages/OnboardingPage";
+import { ReviewsPage } from "./pages/ReviewsPage";
 import { ShadowReviewsPage } from "./pages/ShadowReviewsPage";
 import { TaskDetailPage } from "./pages/TaskDetailPage";
 import { TasksPage } from "./pages/TasksPage";
@@ -31,6 +32,7 @@ function PortalRouter() {
         <Route path="/tasks" element={<TasksPage />} />
         <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
         <Route path="/onboarding" element={<OnboardingPage />} />
+        <Route path="/reviews" element={<ReviewsPage />} />
         <Route path="/shadow" element={<ShadowReviewsPage />} />
         <Route path="/wiki" element={<WikiRulesPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />

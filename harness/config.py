@@ -86,7 +86,7 @@ class Settings(BaseSettings):
     review_token_budget: int = 60_000
     review_max_inline_comments: int = 10
     review_post_when_clean: bool = False
-    review_output_max_tokens: int = 16_000
+    review_output_max_tokens: int = 32_768
     block_severity: str = "high"  # harness/review check run (delivery spec §15)
     publish_check_run: bool = True
 

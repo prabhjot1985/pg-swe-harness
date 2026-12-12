@@ -99,7 +99,10 @@ export interface DeadJob {
   created_at: string;
 }
 
+export type OverviewWindow = "24h" | "7d" | "30d" | "all";
+
 export interface InstallationOverview {
+  window: OverviewWindow;
   installation: {
     id: number;
     account_login: string;
@@ -107,6 +110,12 @@ export interface InstallationOverview {
     status: string;
     rate_limit_reset_at: string | null;
     last_webhook_at: string | null;
+  };
+  attention: {
+    failed_reviews: number;
+    failed_tasks: number;
+    active_sandboxes: number;
+    dead_jobs: number;
   };
   settings: Record<string, any>;
   effective: {
@@ -277,6 +286,36 @@ export interface ShadowFinding {
   } | null;
 }
 
+export interface PullRequestReviewRow {
+  pull_request_id: number;
+  repo_id: number;
+  repo: string;
+  pr_number: number;
+  title: string;
+  base_ref: string;
+  status: string;
+  head_sha: string;
+  last_reviewed_sha: string | null;
+  is_fork: boolean;
+  is_draft: boolean;
+  is_agent_authored: boolean;
+  error: string | null;
+  updated_at: string;
+  created_at: string;
+  review_id: number | null;
+  is_shadow: boolean | null;
+  model: string | null;
+  prompt_version: string | null;
+  cost_usd: string | number | null;
+  findings: ShadowFinding[] | null;
+  reviewed_at: string | null;
+  job_id: number | null;
+  job_status: string | null;
+  job_attempts: number | null;
+  job_max_attempts: number | null;
+  job_last_error: string | null;
+}
+
 export interface ShadowReview {
   review_id: number;
   head_sha: string;
@@ -409,8 +448,10 @@ export const api = {
     ),
   listInstallations: () =>
     request<{ installations: InstallationSummary[] }>("/api/portal/installations"),
-  overview: (iid: number) =>
-    request<InstallationOverview>(`/api/portal/installations/${iid}/overview`),
+  overview: (iid: number, window: OverviewWindow = "30d") =>
+    request<InstallationOverview>(
+      `/api/portal/installations/${iid}/overview?window=${encodeURIComponent(window)}`
+    ),
   patchSettings: (iid: number, patch: Record<string, any>) =>
     request<{ installation_id: number; settings: Record<string, any>; effective: any }>(
       `/api/portal/installations/${iid}/settings`,
@@ -433,19 +474,40 @@ export const api = {
       `/api/portal/installations/${iid}/repositories/${repoId}/reindex`,
       { method: "POST" }
     ),
+  reindexPending: (iid: number) =>
+    request<{ queued: number }>(
+      `/api/portal/installations/${iid}/repositories/reindex-pending`,
+      { method: "POST" }
+    ),
   retryJob: (iid: number, jobId: number) =>
     request<{ id: number; status: string }>(
       `/api/portal/installations/${iid}/jobs/${jobId}/retry`,
       { method: "POST" }
     ),
-  listTasks: (iid: number, params?: { status?: string; repo?: string }) => {
+  retryDeadJobs: (iid: number, kind?: string) =>
+    request<{ retried: number }>(`/api/portal/installations/${iid}/jobs/retry-dead`, {
+      method: "POST",
+      body: JSON.stringify(kind ? { kind } : {}),
+    }),
+  listTasks: (
+    iid: number,
+    params?: { status?: string; repo?: string; q?: string; offset?: number; limit?: number }
+  ) => {
     const qs = new URLSearchParams();
     if (params?.status) qs.set("status", params.status);
     if (params?.repo) qs.set("repo", params.repo);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.offset != null) qs.set("offset", String(params.offset));
+    if (params?.limit != null) qs.set("limit", String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return request<{ tasks: TaskRow[]; runs: any }>(
-      `/api/portal/installations/${iid}/tasks${suffix}`
-    );
+    return request<{
+      tasks: TaskRow[];
+      total: number;
+      limit: number;
+      offset: number;
+      has_more: boolean;
+      runs: any;
+    }>(`/api/portal/installations/${iid}/tasks${suffix}`);
   },
   getTask: (iid: number, taskId: number) =>
     request<TaskDetail>(`/api/portal/installations/${iid}/tasks/${taskId}`),
@@ -458,6 +520,30 @@ export const api = {
     request<{ task_id: number; status: string }>(
       `/api/portal/installations/${iid}/tasks/${taskId}/retry`,
       { method: "POST" }
+    ),
+  listReviews: (
+    iid: number,
+    params?: { status?: string; repo?: string; q?: string; offset?: number; limit?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set("status", params.status);
+    if (params?.repo) qs.set("repo", params.repo);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.offset != null) qs.set("offset", String(params.offset));
+    if (params?.limit != null) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{
+      reviews: PullRequestReviewRow[];
+      total: number;
+      limit: number;
+      offset: number;
+      has_more: boolean;
+    }>(`/api/portal/installations/${iid}/reviews${suffix}`);
+  },
+  rerunReview: (iid: number, repo_id: number, pr_number: number) =>
+    request<{ job_id: number; head_sha: string }>(
+      `/api/portal/installations/${iid}/reviews/rerun`,
+      { method: "POST", body: JSON.stringify({ repo_id, pr_number }) }
     ),
   listShadowReviews: (iid: number, unlabeled: boolean) =>
     request<{ reviews: ShadowReview[] }>(
@@ -479,14 +565,30 @@ export const api = {
     request<any>(`/api/portal/installations/${iid}/reviews/promote-live`, { method: "POST" }),
   listWikiRules: (
     iid: number,
-    params: { status?: string; repo_id?: number | null; flagged?: boolean }
+    params: {
+      status?: string;
+      repo_id?: number | null;
+      flagged?: boolean;
+      q?: string;
+      offset?: number;
+      limit?: number;
+    }
   ) => {
     const qs = new URLSearchParams();
     if (params.status && params.status !== "all") qs.set("status", params.status);
     if (params.repo_id != null) qs.set("repo_id", String(params.repo_id));
     if (params.flagged) qs.set("flagged", "true");
+    if (params.q) qs.set("q", params.q);
+    if (params.offset != null) qs.set("offset", String(params.offset));
+    if (params.limit != null) qs.set("limit", String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return request<{ rules: WikiRule[] }>(`/api/portal/installations/${iid}/wiki/rules${suffix}`);
+    return request<{
+      rules: WikiRule[];
+      total: number;
+      limit: number;
+      offset: number;
+      has_more: boolean;
+    }>(`/api/portal/installations/${iid}/wiki/rules${suffix}`);
   },
   seedWikiRule: (
     iid: number,

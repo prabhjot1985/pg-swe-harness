@@ -389,30 +389,38 @@ class RerunRequest(_Strict):
     pr_number: int
 
 
+async def rerun_review_in_db(conn, *, installation_id: int, repo_id: int,
+                              pr_number: int) -> dict:
+    cur = await conn.execute(
+        "SELECT p.id, p.head_sha, p.base_sha, p.status, r.is_active FROM pull_requests p"
+        " JOIN repositories r ON r.id = p.repo_id WHERE p.installation_id = %s"
+        " AND p.repo_id = %s AND p.pr_number = %s",
+        (installation_id, repo_id, pr_number))
+    pr = await cur.fetchone()
+    if pr is None:
+        raise HTTPException(404, "pull request not found")
+    if pr["status"] == "closed" or not pr["is_active"]:
+        raise HTTPException(409, "pull request is closed or its repository is inactive")
+    await conn.execute("UPDATE pull_requests SET status = 'pending', error = NULL"
+                       " WHERE id = %s", (pr["id"],))
+    job_id = await queue.enqueue(
+        conn, installation_id=installation_id, kind="review",
+        payload={"repo_id": repo_id, "pr_number": pr_number,
+                 "pull_request_id": pr["id"], "head_sha": pr["head_sha"],
+                 "base_sha": pr["base_sha"], "force": True})
+    return {"job_id": job_id, "head_sha": pr["head_sha"]}
+
+
 @router.post("/reviews/rerun")
 async def rerun_review(request: Request, op: Op, body: RerunRequest) -> dict:
     """Force a review of the PR's current head; it supersedes the existing review."""
     async with _pool(request).connection() as conn, conn.transaction():
-        cur = await conn.execute(
-            "SELECT p.id, p.head_sha, p.base_sha, p.status, r.is_active FROM pull_requests p"
-            " JOIN repositories r ON r.id = p.repo_id WHERE p.installation_id = %s"
-            " AND p.repo_id = %s AND p.pr_number = %s",
-            (body.installation_id, body.repo_id, body.pr_number))
-        pr = await cur.fetchone()
-        if pr is None:
-            raise HTTPException(404, "pull request not found")
-        if pr["status"] == "closed" or not pr["is_active"]:
-            raise HTTPException(409, "pull request is closed or its repository is inactive")
-        await conn.execute("UPDATE pull_requests SET status = 'pending', error = NULL"
-                           " WHERE id = %s", (pr["id"],))
-        job_id = await queue.enqueue(
-            conn, installation_id=body.installation_id, kind="review",
-            payload={"repo_id": body.repo_id, "pr_number": body.pr_number,
-                     "pull_request_id": pr["id"], "head_sha": pr["head_sha"],
-                     "base_sha": pr["base_sha"], "force": True})
+        out = await rerun_review_in_db(
+            conn, installation_id=body.installation_id, repo_id=body.repo_id,
+            pr_number=body.pr_number)
     audit("review.rerun", actor=op.actor, installation_id=body.installation_id,
           request_id=op.request_id, repo_id=body.repo_id, pr_number=body.pr_number)
-    return {"job_id": job_id, "head_sha": pr["head_sha"]}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -424,7 +432,8 @@ RuleStatus = Literal["active", "superseded", "deprecated"]
 
 async def list_rules_data(conn, *, min_conf: float, installation_id: int,
                           repo_id: int | None = None, status: RuleStatus | None = "active",
-                          flagged: bool = False, limit: int = 200) -> list[dict]:
+                          flagged: bool = False, q: str | None = None,
+                          offset: int = 0, limit: int = 200) -> tuple[list[dict], int]:
     clauses, params = ["k.installation_id = %s"], [installation_id]
     if repo_id is not None:
         clauses.append("k.repo_id = %s")
@@ -434,7 +443,18 @@ async def list_rules_data(conn, *, min_conf: float, installation_id: int,
         params.append(status)
     if flagged:  # manual rules that feedback would have deprecated (§5.3)
         clauses.append("k.source_type = 'manual_doc' AND k.confidence < 0.35")
-    params.append(limit)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        clauses.append("(k.rule_description ILIKE %s OR k.topic_category ILIKE %s)")
+        params.extend([like, like])
+    where_sql = " AND ".join(clauses)
+    total = (
+        await (
+            await conn.execute(
+                f"SELECT count(*) AS n FROM agent_wiki_knowledge k WHERE {where_sql}", params
+            )
+        ).fetchone()
+    )["n"]
     cur = await conn.execute(
         f"""SELECT k.id, k.repo_id, r.full_name AS repo_full_name, k.source_type,
                    k.source_pr_number, k.topic_category, k.rule_description, k.status,
@@ -443,10 +463,10 @@ async def list_rules_data(conn, *, min_conf: float, installation_id: int,
                    k.confidence >= %s AS injected
             FROM agent_wiki_knowledge k
             LEFT JOIN repositories r ON r.id = k.repo_id
-            WHERE {' AND '.join(clauses)}
-            ORDER BY k.id LIMIT %s""",
-        [min_conf, *params])
-    return await cur.fetchall()
+            WHERE {where_sql}
+            ORDER BY k.id DESC LIMIT %s OFFSET %s""",
+        [min_conf, *params, limit, offset])
+    return await cur.fetchall(), int(total)
 
 
 @router.get("/wiki/rules")
@@ -456,9 +476,9 @@ async def list_rules(request: Request, op: Op, installation_id: int,
                      limit: Annotated[int, Query(ge=1, le=1000)] = 200) -> dict:
     min_conf = request.app.state.settings.wiki_min_confidence
     async with _pool(request).connection() as conn:
-        rules = await list_rules_data(conn, min_conf=min_conf, installation_id=installation_id,
-                                      repo_id=repo_id, status=status, flagged=flagged,
-                                      limit=limit)
+        rules, _ = await list_rules_data(conn, min_conf=min_conf, installation_id=installation_id,
+                                         repo_id=repo_id, status=status, flagged=flagged,
+                                         limit=limit)
     return {"rules": rules}
 
 

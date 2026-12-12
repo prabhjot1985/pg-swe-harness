@@ -2,18 +2,25 @@ import React, { useCallback, useEffect, useState } from "react";
 import { ArrowUpRight, Ban, Plus, XCircle } from "lucide-react";
 import { api, RepositoryInfo, WikiCandidates, WikiRule } from "../api/client";
 import { EmptyState } from "../components/EmptyState";
+import { Pagination } from "../components/Pagination";
 import { StatusBadge } from "../components/StatusBadge";
 import { useAuth } from "../context/AuthContext";
+
+const PAGE_SIZE = 100;
 
 export function WikiRulesPage() {
   const { selectedId } = useAuth();
   const [tab, setTab] = useState<"rules" | "candidates">("rules");
   const [rules, setRules] = useState<WikiRule[]>([]);
+  const [total, setTotal] = useState(0);
+  const [offset, setOffset] = useState(0);
   const [candidates, setCandidates] = useState<WikiCandidates>({ conflicts: [], promotions: [] });
   const [repos, setRepos] = useState<RepositoryInfo[]>([]);
   const [statusFilter, setStatusFilter] = useState("active");
   const [repoFilter, setRepoFilter] = useState<string>("");
   const [flaggedOnly, setFlaggedOnly] = useState(false);
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedQ, setDebouncedQ] = useState("");
 
   // Seed rule form
   const [seedRepoId, setSeedRepoId] = useState<string>("");
@@ -21,6 +28,14 @@ export function WikiRulesPage() {
   const [seedDesc, setSeedDesc] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedQ(searchInput);
+      setOffset(0);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [searchInput]);
 
   const load = useCallback(async () => {
     if (!selectedId) return;
@@ -32,16 +47,20 @@ export function WikiRulesPage() {
           status: statusFilter,
           repo_id: repoFilter ? Number(repoFilter) : undefined,
           flagged: flaggedOnly,
+          q: debouncedQ || undefined,
+          offset,
+          limit: PAGE_SIZE,
         }),
         api.listWikiCandidates(selectedId),
       ]);
       setRepos(ov.repositories);
       setRules(ruleRes.rules);
+      setTotal(ruleRes.total);
       setCandidates(candRes);
     } catch (err: any) {
       setError(err?.message || "Failed to load wiki governance");
     }
-  }, [selectedId, statusFilter, repoFilter, flaggedOnly]);
+  }, [selectedId, statusFilter, repoFilter, flaggedOnly, debouncedQ, offset]);
 
   useEffect(() => {
     void load();
@@ -122,7 +141,7 @@ export function WikiRulesPage() {
               tab === "rules" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
             }`}
           >
-            Rules ({rules.length})
+            Rules ({total})
           </button>
           <button
             onClick={() => setTab("candidates")}
@@ -188,9 +207,19 @@ export function WikiRulesPage() {
 
           {/* Filters */}
           <div className="flex flex-wrap items-center gap-3">
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Search rule or topic..."
+              className="w-56 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+            />
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setOffset(0);
+              }}
               className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs"
             >
               <option value="active">active</option>
@@ -200,7 +229,10 @@ export function WikiRulesPage() {
             </select>
             <select
               value={repoFilter}
-              onChange={(e) => setRepoFilter(e.target.value)}
+              onChange={(e) => {
+                setRepoFilter(e.target.value);
+                setOffset(0);
+              }}
               className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs"
             >
               <option value="">All scopes</option>
@@ -214,7 +246,10 @@ export function WikiRulesPage() {
               <input
                 type="checkbox"
                 checked={flaggedOnly}
-                onChange={(e) => setFlaggedOnly(e.target.checked)}
+                onChange={(e) => {
+                  setFlaggedOnly(e.target.checked);
+                  setOffset(0);
+                }}
                 className="h-3.5 w-3.5 rounded border-zinc-600 bg-zinc-950 text-emerald-500"
               />
               Flagged manual rules only
@@ -282,6 +317,13 @@ export function WikiRulesPage() {
               ))
             )}
           </div>
+          <Pagination
+            total={total}
+            offset={offset}
+            limit={PAGE_SIZE}
+            count={rules.length}
+            onPageChange={setOffset}
+          />
         </div>
       ) : (
         <div className="space-y-6">

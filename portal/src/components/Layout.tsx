@@ -5,6 +5,7 @@ import {
   BookOpenCheck,
   ExternalLink,
   Eye,
+  GitPullRequest,
   LayoutDashboard,
   LogOut,
   RefreshCw,
@@ -28,6 +29,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       badge: active?.active_sandboxes ? active.active_sandboxes : null,
     },
     { to: "/onboarding", label: "Onboarding & Settings", icon: Settings2, badge: null },
+    { to: "/reviews", label: "PR Reviews", icon: GitPullRequest, badge: null },
     { to: "/shadow", label: "Shadow Reviews", icon: Eye, badge: null },
     { to: "/wiki", label: "Wiki Governance", icon: BookOpenCheck, badge: null },
   ];
