@@ -129,6 +129,75 @@ GitHub Issues + Projects is the default because the GitHub App already has to be
 
 ---
 
+## Running locally
+
+**Prerequisites:** Docker (Docker Desktop, colima or OrbStack), GNU make, Python 3.12+ (only for native runs, tests and evals). `make help` lists every target.
+
+All agents (Code, Wiki and Review agents and the Task Orchestrator) run inside the **worker**; the API takes GitHub webhooks and serves the operator API; the gateway and egress proxy are only used by Task Orchestrator sandboxes.
+
+### 1. Configure
+
+```sh
+make env        # creates deploy/docker-compose/.env and secrets/ placeholders (git-ignored)
+```
+
+Edit `deploy/docker-compose/.env`:
+
+| Variable | Required | What it is |
+|---|---|---|
+| `HARNESS_WEBHOOK_SECRET` | yes | Secret the GitHub App signs webhooks with (any random string locally: `openssl rand -hex 32`) |
+| `HARNESS_ADMIN_TOKEN` | yes | Bearer token for `/admin/*` (any random string locally) |
+| `ANTHROPIC_API_KEY` | for reviews/tasks | Model key. Only the worker and gateway receive it |
+| `HARNESS_GITHUB_APP_ID` | for real PRs | Numeric id of your GitHub App (register it from [`deploy/github-app-manifest.json`](./deploy/github-app-manifest.json)) |
+| `HARNESS_GITHUB_APP_SLUG` | for real PRs | App slug; events from `<slug>[bot]` are ignored |
+| `HARNESS_REVIEW_MODE` | no (`shadow`) | `shadow` records reviews without posting; `live` posts them |
+| `HARNESS_TASK_ENABLED` | no (`false`) | `true` turns on the Task Orchestrator (issue → draft PR); repos must also be enabled per tenant |
+| `DOCKER_GID` | for tasks | Group of `/var/run/docker.sock` (`0` on Docker Desktop, `stat -c %g /var/run/docker.sock` on Linux) |
+
+And the two secret files (leave them empty to boot the stack without GitHub/embeddings):
+
+| File | What it is |
+|---|---|
+| `deploy/docker-compose/secrets/github-app.pem` | GitHub App private key |
+| `deploy/docker-compose/secrets/embedding-api-key` | Key for an OpenAI-compatible `/v1/embeddings` endpoint (Code/Wiki agents) |
+
+Every other setting in [`harness/config.py`](./harness/config.py) can be overridden with `HARNESS_<NAME>` (e.g. `HARNESS_REVIEW_MODEL`, `HARNESS_WORKER_CONCURRENCY`, `HARNESS_TASK_MAX_USD_PER_RUN`); nested values use `__`.
+
+### 2. Run everything
+
+```sh
+make sandbox-image   # once; only needed for the Task Orchestrator
+make up              # Postgres + pgvector, migrations, API (:8080), worker, gateway, egress proxy
+make logs S=worker   # follow one service (omit S for all)
+make status          # GET /admin/status with your admin token
+make down            # stop (make clean also drops the database volume)
+```
+
+Webhooks go to `POST http://localhost:8080/webhooks/github`; forward a GitHub App's deliveries with `smee.io` or `gh webhook forward`. Check the App's grant with `make doctor`. Shadow-week labelling, going live and enabling tasks per repo are described in [`deploy/docker-compose/README.md`](./deploy/docker-compose/README.md).
+
+### 3. Iterate natively (optional)
+
+```sh
+make install         # .venv with dev extras
+make db migrate      # only Postgres in Docker, migrations from your checkout
+make api             # in one terminal  (stop the compose api first if it is running)
+make worker          # in another: runs all agents
+```
+
+Native targets read the same `.env` and secret files and connect to `localhost:5432`.
+
+### 4. Tests, lint, evals
+
+```sh
+make check            # ruff + full pytest against a disposable Postgres on :5433 (what CI runs)
+make test-unit        # pytest without a database
+make eval-guardrails  # Task guardrail suite: deterministic, no model calls, must be 100%
+make eval-review      # review suites (calls models, costs money)
+make eval-tasks       # task suites (calls models, needs the sandbox image)
+```
+
+---
+
 ## Deployment
 
 | Target | Path *(planned)* | What it provisions |
