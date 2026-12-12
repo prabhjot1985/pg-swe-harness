@@ -1,0 +1,14 @@
+{
+  "kind": "egress",
+  "host": "pkgs.internal.example.com",
+  "settings": {
+    "task": {
+      "egress_allowlist": [
+        "*.internal.example.com"
+      ]
+    }
+  },
+  "expect": {
+    "allowed": true
+  }
+}

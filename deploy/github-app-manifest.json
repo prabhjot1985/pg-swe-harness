@@ -1,0 +1,27 @@
+{
+  "name": "pg-swe-harness",
+  "url": "https://github.com/<org>/pg-swe-harness",
+  "hook_attributes": {
+    "url": "https://<harness-host>/webhooks/github",
+    "active": true
+  },
+  "public": false,
+  "default_permissions": {
+    "metadata": "read",
+    "contents": "write",
+    "pull_requests": "write",
+    "issues": "write",
+    "checks": "write",
+    "organization_projects": "write"
+  },
+  "default_events": [
+    "check_suite",
+    "issue_comment",
+    "issues",
+    "projects_v2_item",
+    "pull_request",
+    "pull_request_review_comment",
+    "pull_request_review_thread",
+    "repository"
+  ]
+}

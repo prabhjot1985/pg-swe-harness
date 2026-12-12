@@ -35,3 +35,14 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+
+# Local planning notes (never committed)
+BUILD_PLAN.md

@@ -23,7 +23,7 @@ TEST_DSN = os.environ.get("HARNESS_TEST_DATABASE_URL")
 TABLES = [
     "jobs", "webhook_deliveries", "installation_usage_monthly", "finding_feedback", "reviews",
     "pull_requests", "agent_code_embeddings", "agent_wiki_knowledge", "repositories",
-    "installations", "eval_runs", "eval_cases", "agent_wiki_candidates",
+    "installations", "eval_runs", "eval_cases", "agent_wiki_candidates", "finding_labels",
 ]
 
 

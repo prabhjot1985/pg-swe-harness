@@ -248,10 +248,16 @@ async def handle_review(ctx: JobContext) -> None:
                 (head_sha, pr_id, head_sha))
             await ctx.complete_in(conn)
 
-    # 7. Post-review hook: agent-authored PRs go to the Task Orchestrator (M2).
-    if pr["is_agent_authored"]:
-        log.info("agent PR reviewed; task orchestrator hook pending M2",
-                 extra={"pull_request_id": pr_id})
+    # 7. Post-review hook: findings on agent-authored PRs go back to the Task
+    # Orchestrator as an iteration trigger (review-agent §4.3, task-orchestrator §9).
+    if pr["is_agent_authored"] and live and ctx.finished:
+        from harness.tasks import orchestrator
+
+        outcome = await orchestrator.on_review(
+            ctx.pool, ctx.settings, installation_id=iid, pull_request_id=pr_id,
+            head_sha=head_sha, findings=[f.record() for f in result.findings])
+        log.info("agent PR review handed to the task orchestrator",
+                 extra={"pull_request_id": pr_id, "outcome": outcome})
 
     log.info("review completed", extra={
         "job_id": job.id, "installation_id": iid, "repo_id": ref.repo_id,
@@ -419,5 +425,14 @@ HANDLERS: dict[str, Handler] = {
     "wiki_memory_update": handle_wiki_memory,
     "repo_backfill": handle_backfill,
     "wiki_reembed": handle_wiki_reembed,
-    # task_start / task_finalize: Task Orchestrator (M2).
 }
+
+
+def _task_handlers() -> None:
+    from harness.tasks import orchestrator
+
+    HANDLERS["task_start"] = orchestrator.handle_task_start
+    HANDLERS["task_finalize"] = orchestrator.handle_task_finalize
+
+
+_task_handlers()

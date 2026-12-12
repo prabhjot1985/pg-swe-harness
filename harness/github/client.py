@@ -145,6 +145,78 @@ class GitHubClient:
                            json={"status": "completed", "conclusion": conclusion,
                                  "output": {"title": title, "summary": summary}})
 
+    # -- tasks (task-orchestrator/spec.md §3, §8, §9) --------------------------
+
+    async def scoped_token(self, repo: str, permissions: dict[str, str]) -> str:
+        token, _ = await self._app.scoped_token(self.installation_id, self.api_url,
+                                                repository=repo, permissions=permissions)
+        return token
+
+    async def issue(self, repo: str, number: int) -> dict:
+        return (await self.request("GET", f"/repos/{repo}/issues/{number}")).json()
+
+    async def list_issue_comments(self, repo: str, number: int, limit: int = 100) -> list[dict]:
+        return await self.paginate(f"/repos/{repo}/issues/{number}/comments", limit=limit)
+
+    async def add_labels(self, repo: str, number: int, labels: list[str]) -> None:
+        await self.request("POST", f"/repos/{repo}/issues/{number}/labels",
+                           json={"labels": labels})
+
+    async def remove_label(self, repo: str, number: int, label: str) -> None:
+        from urllib.parse import quote
+
+        await self.request("DELETE", f"/repos/{repo}/issues/{number}/labels/"
+                           f"{quote(label, safe='')}", ok=(404,))
+
+    async def branch_head(self, repo: str, branch: str) -> str | None:
+        from urllib.parse import quote
+
+        resp = await self.request("GET", f"/repos/{repo}/git/ref/heads/{quote(branch)}",
+                                  ok=(404, 409))
+        if resp.status_code != 200:
+            return None
+        return resp.json()["object"]["sha"]
+
+    async def file_at(self, repo: str, path: str, ref: str) -> bytes | None:
+        resp = await self.request("GET", f"/repos/{repo}/contents/{path}",
+                                  params={"ref": ref},
+                                  headers={"Accept": "application/vnd.github.raw+json"},
+                                  ok=(404,))
+        return None if resp.status_code == 404 else resp.content
+
+    async def create_pull(self, repo: str, *, title: str, head: str, base: str, body: str,
+                          draft: bool = True) -> dict:
+        return (await self.request("POST", f"/repos/{repo}/pulls", json={
+            "title": title, "head": head, "base": base, "body": body, "draft": draft,
+            "maintainer_can_modify": False})).json()
+
+    async def find_pull(self, repo: str, *, head_owner: str, branch: str) -> dict | None:
+        resp = await self.request("GET", f"/repos/{repo}/pulls",
+                                  params={"head": f"{head_owner}:{branch}", "state": "all"})
+        pulls = resp.json()
+        return pulls[0] if pulls else None
+
+    async def suite_check_runs(self, repo: str, suite_id: int) -> list[dict]:
+        resp = await self.request("GET", f"/repos/{repo}/check-suites/{suite_id}/check-runs",
+                                  params={"per_page": 100})
+        return resp.json().get("check_runs", [])
+
+    async def check_run_annotations(self, repo: str, check_run_id: int) -> list[dict]:
+        resp = await self.request("GET", f"/repos/{repo}/check-runs/{check_run_id}/"
+                                  "annotations", params={"per_page": 50}, ok=(403, 404))
+        return resp.json() if resp.status_code == 200 else []
+
+    async def review_threads(self, repo: str, number: int) -> list[dict]:
+        owner, name = repo.split("/", 1)
+        data = await self.graphql(
+            """query($owner: String!, $name: String!, $number: Int!) {
+                 repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                   reviewThreads(first: 50) { nodes { isResolved path line
+                     comments(first: 1) { nodes { body author { login } } } } } } } }""",
+            {"owner": owner, "name": name, "number": number})
+        pr = ((data.get("repository") or {}).get("pullRequest") or {})
+        return (pr.get("reviewThreads") or {}).get("nodes") or []
+
 
 def is_bot(user: dict | None, bot_login: str | None = None) -> bool:
     """Bots (including this harness) never feed learning or feedback."""

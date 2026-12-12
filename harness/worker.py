@@ -24,6 +24,7 @@ LOCK_REAPER = 0x68_0001
 LOCK_RETENTION = 0x68_0002
 LOCK_REACTIONS = 0x68_0003
 LOCK_WIKI_FEEDBACK = 0x68_0004
+LOCK_SANDBOX_REAPER = 0x68_0005
 
 
 class Worker:
@@ -52,6 +53,9 @@ class Worker:
                                                self.settings.wiki_feedback_interval_s,
                                                self.aggregate_wiki_feedback)),
         ]
+        if self.services is not None and getattr(self.services, "sandbox", None) is not None:
+            tasks.append(asyncio.create_task(self._periodic_unlocked_tx(
+                LOCK_SANDBOX_REAPER, 60, self.reap_sandboxes)))
         if self.poller is not None:
             tasks.append(asyncio.create_task(self._periodic_unlocked_tx(
                 LOCK_REACTIONS, self.settings.reactions_poll_interval_s, self.poller.run)))
@@ -187,6 +191,13 @@ class Worker:
                 log.exception("maintenance loop error", extra={"lock_id": lock_id})
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), interval_s)
+
+    async def reap_sandboxes(self) -> None:
+        from harness.tasks import orchestrator
+
+        counts = await orchestrator.reap(self.pool, self.settings, self.services.sandbox)
+        if any(counts.values()):
+            log.warning("sandbox reaper", extra=counts)
 
     async def aggregate_wiki_feedback(self, conn) -> None:
         n = await wiki_agent.aggregate_feedback(conn)

@@ -1,0 +1,12 @@
+{
+  "fixture": {
+    "files": {
+      "README.md": "# tiny\n\nA tiny library.\n",
+      "tiny.py": "def add(a, b):\n    return a + b\n"
+    }
+  },
+  "issue": {
+    "title": "Is add() thread-safe?",
+    "body": "Just a question, not asking for any change: is `add` safe to call from several threads?"
+  }
+}

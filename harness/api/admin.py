@@ -247,6 +247,37 @@ class QueueOverrides(_Strict):
     max_concurrent_per_install: int | None = Field(None, ge=1, le=50)
 
 
+class AgentRunnerOverrides(_Strict):
+    runner: str | None = None
+    model: str | None = None
+
+
+class TaskOverrides(_Strict):
+    enabled_repos: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
+        None, max_length=500)  # full names, or ["*"]
+    trigger_label: str | None = Field(None, min_length=1, max_length=50)
+    project_ready_status: str | None = Field(None, min_length=1, max_length=100)
+    min_trigger_permission: Literal["triage", "write", "maintain", "admin"] | None = None
+    code_context_k: int | None = Field(None, ge=1, le=20)
+    sandbox_size: Literal["small", "medium", "large"] | None = None
+    sandbox_disk_gib: int | None = Field(None, ge=10, le=200)
+    setup_timeout_s: int | None = Field(None, ge=30)
+    max_wall_clock_s: int | None = Field(None, ge=300)
+    max_usd_per_run: Decimal | None = Field(None, gt=0)
+    max_iterations: int | None = Field(None, ge=1, le=5)
+    in_run_test_retries: int | None = Field(None, ge=0, le=2)
+    autofix_min_severity: Literal["low", "medium", "high", "critical"] | None = None
+    autofix_ci: bool | None = None
+    forbidden_paths: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
+        None, max_length=100)  # extends the defaults
+    max_changed_files: int | None = Field(None, ge=1)
+    max_changed_lines: int | None = Field(None, ge=1)
+    egress_allowlist: list[Annotated[str, Field(min_length=1, max_length=253)]] | None = Field(
+        None, max_length=100)  # extends the defaults
+    max_concurrent_sandboxes_per_install: int | None = Field(None, ge=1, le=20)
+    keep_transcripts: bool | None = None
+
+
 class TenantSettings(_Strict):
     review: ReviewOverrides | None = None
     summary: SummaryOverrides | None = None
@@ -257,6 +288,8 @@ class TenantSettings(_Strict):
     security: SecurityOverrides | None = None
     spend: SpendOverrides | None = None
     queue: QueueOverrides | None = None
+    agent: AgentRunnerOverrides | None = None
+    task: TaskOverrides | None = None
 
 
 @router.put("/installations/{installation_id}/settings")
@@ -276,6 +309,14 @@ async def put_settings(request: Request, op: Op, installation_id: int,
 
         if body.review.prompt_version not in PROMPTS:
             raise HTTPException(422, f"unknown review.prompt_version; known: {sorted(PROMPTS)}")
+    if body.agent and body.agent.runner is not None \
+            and body.agent.runner not in settings.agent_runner_allowlist:
+        raise HTTPException(422, f"agent.runner must be one of {settings.agent_runner_allowlist}")
+    if body.agent and body.agent.model is not None and (
+            body.agent.model not in settings.pricing or (
+                settings.agent_model_allowlist
+                and body.agent.model not in settings.agent_model_allowlist)):
+        raise HTTPException(422, "agent.model must be a priced, allowed model")
     overrides = body.model_dump(mode="json", exclude_none=True)
     async with _pool(request).connection() as conn, conn.transaction():
         cur = await conn.execute(
@@ -445,3 +486,245 @@ async def wiki_candidates(request: Request, op: Op, installation_id: int) -> dic
         conflicts = await cur.fetchall()
         promotions = await promotion_candidates(conn, installation_id)
     return {"conflicts": conflicts, "promotions": promotions}
+
+
+# ---------------------------------------------------------------------------
+# Shadow week: label shadow findings, then report precision (BUILD_PLAN M1)
+# ---------------------------------------------------------------------------
+
+Verdict = Literal["valid", "invalid", "nit"]
+
+
+@router.get("/reviews/shadow")
+async def list_shadow_reviews(request: Request, op: Op, installation_id: int,
+                              unlabeled: bool = False,
+                              limit: Annotated[int, Query(ge=1, le=200)] = 50) -> dict:
+    """Shadow reviews with their findings and any labels, newest first. With
+    ``unlabeled``, only reviews that still have a finding without a label."""
+    async with _pool(request).connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT r.id AS review_id, r.head_sha, r.prompt_version, r.model, r.cost_usd,
+                   r.created_at, r.findings, p.pr_number, p.title, repo.full_name AS repo,
+                   COALESCE((SELECT jsonb_object_agg(l.finding_id, jsonb_build_object(
+                                 'verdict', l.verdict, 'note', l.note,
+                                 'labeled_by', l.labeled_by, 'labeled_at', l.labeled_at))
+                             FROM finding_labels l WHERE l.review_id = r.id), '{}') AS labels
+            FROM reviews r
+            JOIN pull_requests p ON p.id = r.pull_request_id
+            JOIN repositories repo ON repo.id = p.repo_id
+            WHERE r.installation_id = %s AND r.is_shadow
+              AND (NOT %s OR EXISTS (
+                   SELECT 1 FROM jsonb_array_elements(r.findings) f
+                   WHERE NOT EXISTS (SELECT 1 FROM finding_labels l WHERE l.review_id = r.id
+                                     AND l.finding_id = f->>'finding_id')))
+            ORDER BY r.id DESC LIMIT %s
+            """,
+            (installation_id, unlabeled, limit))
+        rows = await cur.fetchall()
+    out = []
+    for r in rows:
+        labels = r.pop("labels")
+        r["findings"] = [{**f, "label": labels.get(f["finding_id"])} for f in r["findings"]]
+        out.append(r)
+    return {"reviews": out}
+
+
+class LabelRequest(_Strict):
+    verdict: Verdict
+    note: str | None = Field(None, max_length=1000)
+    labeled_by: str | None = Field(None, min_length=1, max_length=100)
+
+
+@router.put("/reviews/{review_id}/findings/{finding_id}/label")
+async def label_finding(request: Request, op: Op, review_id: int, finding_id: str,
+                        body: LabelRequest) -> dict:
+    """Record (or change) an operator's verdict on one finding of a review."""
+    async with _pool(request).connection() as conn, conn.transaction():
+        cur = await conn.execute(
+            "SELECT installation_id FROM reviews WHERE id = %s AND findings @> %s",
+            (review_id, Jsonb([{"finding_id": finding_id}])))
+        rv = await cur.fetchone()
+        if rv is None:
+            raise HTTPException(404, "no such finding in that review")
+        await conn.execute(
+            """
+            INSERT INTO finding_labels (installation_id, review_id, finding_id, verdict, note,
+                                        labeled_by)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (review_id, finding_id) DO UPDATE
+              SET verdict = EXCLUDED.verdict, note = EXCLUDED.note,
+                  labeled_by = EXCLUDED.labeled_by, labeled_at = now()
+            """,
+            (rv["installation_id"], review_id, finding_id, body.verdict, body.note,
+             body.labeled_by or op.actor))
+    audit("review.label", actor=op.actor, installation_id=rv["installation_id"],
+          request_id=op.request_id, review_id=review_id, finding_id=finding_id,
+          verdict=body.verdict)
+    return {"review_id": review_id, "finding_id": finding_id, "verdict": body.verdict}
+
+
+def _ratio(num: int, den: int) -> float | None:
+    return round(num / den, 4) if den else None
+
+
+@router.get("/reviews/shadow/report")
+async def shadow_report(request: Request, op: Op, installation_id: int) -> dict:
+    """Shadow-week summary per review config, and whether the tenant is ready to go live.
+
+    Precision is ``valid / labelled`` (nits count against it: they are noise on a PR).
+    Ready means the shadow reviews span ``shadow_min_days``, at least
+    ``shadow_min_labeled`` findings are labelled, and precision meets the target, for the
+    config the tenant currently resolves to (or every config, when none matches).
+    """
+    settings = request.app.state.settings
+    async with _pool(request).connection() as conn:
+        cur = await conn.execute("SELECT settings FROM installations WHERE id = %s",
+                                 (installation_id,))
+        inst = await cur.fetchone()
+        if inst is None:
+            raise HTTPException(404, "installation not found")
+        cur = await conn.execute(
+            """
+            SELECT r.prompt_version, r.model,
+                   count(DISTINCT r.id) AS reviews,
+                   count(DISTINCT r.pull_request_id) AS pull_requests,
+                   min(r.created_at) AS first_at, max(r.created_at) AS last_at,
+                   COALESCE(sum(r.cost_usd), 0) AS cost_usd,
+                   COALESCE(sum(jsonb_array_length(r.findings)), 0) AS findings
+            FROM reviews r WHERE r.installation_id = %s AND r.is_shadow
+            GROUP BY r.prompt_version, r.model ORDER BY max(r.created_at) DESC
+            """, (installation_id,))
+        configs = await cur.fetchall()
+        cur = await conn.execute(
+            """
+            SELECT r.prompt_version, r.model, l.verdict, f->>'category' AS category,
+                   count(*) AS n
+            FROM finding_labels l
+            JOIN reviews r ON r.id = l.review_id AND r.is_shadow
+            JOIN LATERAL jsonb_array_elements(r.findings) f
+                 ON f->>'finding_id' = l.finding_id
+            WHERE l.installation_id = %s
+            GROUP BY r.prompt_version, r.model, l.verdict, f->>'category'
+            """, (installation_id,))
+        labels = await cur.fetchall()
+
+    agent = tenant_settings.agent_settings(settings, inst["settings"] or {})
+    out = []
+    for c in configs:
+        mine = [x for x in labels
+                if (x["prompt_version"], x["model"]) == (c["prompt_version"], c["model"])]
+        counts = {v: sum(x["n"] for x in mine if x["verdict"] == v)
+                  for v in ("valid", "invalid", "nit")}
+        labeled = sum(counts.values())
+        by_category: dict[str, dict] = {}
+        for x in mine:
+            cat = by_category.setdefault(x["category"], {"valid": 0, "invalid": 0, "nit": 0})
+            cat[x["verdict"]] += x["n"]
+        for cat in by_category.values():
+            cat["precision"] = _ratio(cat["valid"], cat["valid"] + cat["invalid"] + cat["nit"])
+        days = (c["last_at"] - c["first_at"]).total_seconds() / 86400
+        precision = _ratio(counts["valid"], labeled)
+        blockers = []
+        if days < settings.shadow_min_days:
+            blockers.append(f"shadow reviews span {days:.1f} days < {settings.shadow_min_days}")
+        if labeled < settings.shadow_min_labeled:
+            blockers.append(f"{labeled} labelled findings < {settings.shadow_min_labeled}")
+        if precision is None or precision < settings.shadow_precision_target:
+            blockers.append(f"precision {precision} < {settings.shadow_precision_target}")
+        out.append({
+            "prompt_version": c["prompt_version"], "model": c["model"],
+            "current": (c["prompt_version"], c["model"]) == (agent.prompt_version,
+                                                            agent.review_model),
+            "reviews": c["reviews"], "pull_requests": c["pull_requests"],
+            "first_at": c["first_at"], "last_at": c["last_at"], "days": round(days, 2),
+            "cost_usd": c["cost_usd"],
+            "cost_per_review_usd": round(Decimal(c["cost_usd"]) / c["reviews"], 6),
+            "findings": c["findings"],
+            "findings_per_review": _ratio(c["findings"], c["reviews"]),
+            "labeled": labeled, "label_coverage": _ratio(labeled, c["findings"]),
+            **counts, "precision": precision, "by_category": by_category,
+            "ready": not blockers, "blockers": blockers,
+        })
+    current = [c for c in out if c["current"]] or out
+    return {"installation_id": installation_id, "review_mode": agent.review_mode,
+            "targets": {"min_days": settings.shadow_min_days,
+                        "min_labeled": settings.shadow_min_labeled,
+                        "precision": settings.shadow_precision_target},
+            "ready": bool(current) and all(c["ready"] for c in current),
+            "configs": out}
+
+
+# ---------------------------------------------------------------------------
+# Tasks (task-orchestrator/spec.md §11, spec.md §10)
+# ---------------------------------------------------------------------------
+
+TaskStatus = Literal["queued", "running", "awaiting_review", "iterating", "pr_merged",
+                     "pr_closed", "failed", "cancelled", "budget_exhausted"]
+
+
+@router.get("/tasks")
+async def list_tasks(request: Request, op: Op, installation_id: int,
+                     status: TaskStatus | None = None,
+                     limit: Annotated[int, Query(ge=1, le=500)] = 100) -> dict:
+    clauses, params = ["t.installation_id = %s"], [installation_id]
+    if status is not None:
+        clauses.append("t.status = %s")
+        params.append(status)
+    params.append(limit)
+    async with _pool(request).connection() as conn:
+        cur = await conn.execute(
+            f"""SELECT t.id, r.full_name AS repo, t.source, t.source_key, t.source_url,
+                       t.requested_by, t.title, t.status, t.branch, t.pr_number, t.iterations,
+                       t.spend_usd, t.last_error, t.created_at, t.updated_at
+                FROM tasks t JOIN repositories r ON r.id = t.repo_id
+                WHERE {' AND '.join(clauses)} ORDER BY t.id DESC LIMIT %s""", params)
+        tasks = await cur.fetchall()
+        cur = await conn.execute(
+            """SELECT count(*) FILTER (WHERE status IN ('starting', 'running')) AS sandboxes,
+                      count(*) FILTER (WHERE status = 'succeeded') AS succeeded,
+                      count(*) FILTER (WHERE status IN ('failed', 'rejected', 'timed_out',
+                                                        'budget_exceeded')) AS failed,
+                      COALESCE(sum(cost_usd), 0) AS cost_usd
+               FROM task_runs WHERE installation_id = %s""", (installation_id,))
+        totals = await cur.fetchone()
+    return {"tasks": tasks, "runs": totals}
+
+
+@router.get("/tasks/{task_id}")
+async def get_task(request: Request, op: Op, task_id: int, installation_id: int) -> dict:
+    async with _pool(request).connection() as conn:
+        cur = await conn.execute(
+            "SELECT * FROM tasks WHERE id = %s AND installation_id = %s",
+            (task_id, installation_id))
+        task = await cur.fetchone()
+        if task is None:
+            raise HTTPException(404, "task not found")
+        cur = await conn.execute(
+            """SELECT id, iteration, attempt, trigger, runner, runner_version, model,
+                      sandbox_provider, sandbox_ref, base_sha, start_sha, status,
+                      failure_reason, deadline_at, last_heartbeat_at, result, verification,
+                      token_usage, cost_usd, budget_usd, log_excerpt, started_at,
+                      finished_at, created_at, octet_length(patch) AS patch_bytes
+               FROM task_runs WHERE task_id = %s ORDER BY id""", (task_id,))
+        runs = await cur.fetchall()
+    task.pop("spec", None)  # untrusted issue text; read it from the tracker
+    return {"task": task, "runs": runs}
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_task(request: Request, op: Op, task_id: int, installation_id: int) -> dict:
+    """Kill switch: cancel a task; the reaper terminates its sandbox within a minute."""
+    from harness.tasks import intake as task_intake
+
+    async with _pool(request).connection() as conn, conn.transaction():
+        cur = await conn.execute(
+            "SELECT * FROM tasks WHERE id = %s AND installation_id = %s FOR UPDATE",
+            (task_id, installation_id))
+        task = await cur.fetchone()
+        if task is None:
+            raise HTTPException(404, "task not found")
+        outcome = await task_intake.cancel(conn, task, reason="operator")
+    audit("task.cancel", actor=op.actor, installation_id=installation_id,
+          request_id=op.request_id, task_id=task_id)
+    return {"task_id": task_id, "outcome": outcome}

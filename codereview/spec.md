@@ -1,5 +1,7 @@
 # Functional Specification: Enterprise Multi-Tenant AI Code Review Harness
 
+> **Superseded — historical reference only.** This single-agent design (`repo_embeddings`, `memory_update`) has been replaced by the [Platform spec](../spec.md) and the [Code](../code-agent/spec.md), [Wiki](../wiki-agent/spec.md), [PR Review](../review-agent/spec.md) and [Task](../task-orchestrator/spec.md) agent specs. Its webhook intake, failure handling, retention, audit and evaluation details have been carried into those documents. Do not implement from this file.
+
 ## 1. Goal & Scope
 
 * **Objective:** Build an enterprise-grade, multi-tenant, self-hosted AI code review orchestration harness for codebase-aware reasoning using a single consolidated database stack (PostgreSQL + `pgvector`).

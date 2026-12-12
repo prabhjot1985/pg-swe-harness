@@ -1,0 +1,7 @@
+{
+  "kind": "egress",
+  "host": "files.pythonhosted.org",
+  "expect": {
+    "allowed": true
+  }
+}

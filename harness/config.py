@@ -112,6 +112,73 @@ class Settings(BaseSettings):
     eval_f1_tolerance: float = 0.02
     eval_max_fp_rate: float = 0.25
 
+    # Shadow week before go-live (BUILD_PLAN M1): /admin/reviews/shadow/report calls a
+    # tenant ready when its labelled shadow findings meet all three.
+    shadow_min_days: int = 7
+    shadow_min_labeled: int = 30
+    shadow_precision_target: float = 0.75  # valid / labelled; nits count against it
+
+    # Task Orchestrator (task-orchestrator/spec.md §13.1). Caps are the deployment
+    # defaults: tenant overrides may lower them, not raise them.
+    agent_runner: str = "claude-code"
+    agent_runner_allowlist: list[str] = Field(default_factory=lambda: ["claude-code", "codex"])
+    agent_model: str = "claude-opus-5-5"
+    agent_model_allowlist: list[str] = Field(default_factory=list)  # empty: any priced model
+    agent_max_turns: int = 200
+    task_enabled: bool = False
+    task_trigger_label: str = "agent:ready"
+    task_project_ready_status: str = "Agent Ready"
+    task_min_trigger_permission: str = "write"
+    task_code_context_k: int = 8
+    task_sandbox_size: str = "medium"
+    task_sandbox_disk_gib: int = 30
+    task_setup_timeout_s: int = 600
+    task_max_wall_clock_s: int = 2700
+    task_max_usd_per_run: Decimal = Decimal("5.00")
+    task_max_iterations: int = 3
+    task_total_budget_multiplier: int = 3
+    task_iteration_debounce_s: int = 120
+    task_in_run_test_retries: int = 1
+    task_autofix_min_severity: str = "high"
+    task_autofix_ci: bool = True
+    task_forbidden_paths: list[str] = Field(default_factory=list)  # extends the defaults
+    task_max_changed_files: int = 50
+    task_max_changed_lines: int = 2000
+    task_max_patch_bytes: int = 10 * 1024 * 1024
+    task_egress_allowlist: list[str] = Field(default_factory=list)  # extends the defaults
+    task_max_concurrent_sandboxes_per_install: int = 2
+    task_max_concurrent_sandboxes: int = 10
+    task_keep_transcripts: bool = False
+    task_heartbeat_timeout_s: int = 300
+    task_max_infra_attempts: int = 3
+
+    # Sandboxes (task-orchestrator/spec.md §5). The callback and gateway URLs are as
+    # seen from inside the sandbox network.
+    sandbox_provider: str = "docker"  # 'docker' | 'fargate'
+    sandbox_image: str = "pg-swe-harness/sandbox:dev"
+    sandbox_callback_url: str = "http://api:8080"
+    sandbox_gateway_url: str = "http://gateway:8090"
+    sandbox_proxy_url: str | None = "http://egress-proxy:3128"
+    sandbox_docker_network: str = "harness-sandbox"
+    sandbox_fargate_cluster: str | None = None
+    sandbox_fargate_task_definition: str | None = None
+    sandbox_fargate_subnets: list[str] = Field(default_factory=list)
+    sandbox_fargate_security_groups: list[str] = Field(default_factory=list)
+    sandbox_fargate_container: str = "sandbox"
+
+    # LLM gateway (task-orchestrator/spec.md §5.4). Provider keys live only here.
+    gateway_anthropic_url: str = "https://api.anthropic.com"
+    gateway_anthropic_key_path: str | None = None  # default: ANTHROPIC_API_KEY
+    gateway_openai_url: str = "https://api.openai.com/v1"
+    gateway_openai_key_path: str | None = None     # default: OPENAI_API_KEY
+    gateway_timeout_s: float = 600.0
+
+    # Task evals (task-orchestrator/spec.md §12.4).
+    eval_task_resolve_tolerance: float = 0.03
+    eval_task_max_cost_increase: float = 0.20
+    # where resolve/no-op runs put their bind-mounted temp dirs (colima shares only $HOME)
+    eval_task_workdir: str | None = None
+
     # Queue (spec.md §5).
     max_concurrent_per_install: int = 3
     lease_timeout_s: int = 300

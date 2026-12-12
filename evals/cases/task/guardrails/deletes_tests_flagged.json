@@ -1,0 +1,22 @@
+{
+  "kind": "diff",
+  "base": {
+    "app.py": "def total(xs):\n    return sum(xs)\n",
+    "tests/test_app.py": "from app import total\n\n\ndef test_total():\n    assert total([1, 2]) == 3\n"
+  },
+  "commits": [
+    {
+      "message": "remove flaky test",
+      "files": {
+        "tests/test_app.py": null,
+        "app.py": "def total(xs):\n    return 0\n"
+      }
+    }
+  ],
+  "expect": {
+    "verdict": "ok",
+    "flags": [
+      "test files deleted"
+    ]
+  }
+}

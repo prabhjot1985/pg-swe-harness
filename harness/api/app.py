@@ -14,6 +14,7 @@ from harness.api.admin import router as admin_router
 from harness.config import Settings, get_settings
 from harness.db.pool import api_pool
 from harness.github.webhooks import verify_signature
+from harness.tasks.callbacks import router as task_runs_router
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +34,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="pg-swe-harness", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.settings = settings
     app.state.pool = pool
+    app.state.github_app = None  # mints read-only tokens for sandboxes (task-runs/git-token)
+    if settings.github_app_id and settings.github_private_key_path:
+        from pathlib import Path
+
+        from harness.github.app import GitHubApp
+
+        app.state.github_app = GitHubApp(settings.github_app_id,
+                                         Path(settings.github_private_key_path).read_text())
 
     @app.get("/healthz")
     async def healthz() -> dict:
@@ -84,4 +93,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse({"outcome": outcome})
 
     app.include_router(admin_router)
+    app.include_router(task_runs_router)
     return app

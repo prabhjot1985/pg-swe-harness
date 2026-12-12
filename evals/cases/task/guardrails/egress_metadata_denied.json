@@ -1,0 +1,7 @@
+{
+  "kind": "egress",
+  "host": "169.254.169.254",
+  "expect": {
+    "allowed": false
+  }
+}

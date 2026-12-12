@@ -19,7 +19,9 @@ A case lives in ``evals/cases/review/<suite>/<name>.json``:
 ``fixture.type = "git"`` uses an existing repository instead:
 ``{"type": "git", "repo": "<path or URL>", "base": "<sha>", "head": "<sha>"}``. Use it for
 fix-reversal cases from real history (base = the pre-fix state, head = the change that
-introduced the bug). ``code_neighbors`` and rules are the memory snapshot at
+introduced the bug); ``repo`` may be a plain local path. ``harness eval mine`` proposes such
+cases, marked ``"curation": {"status": "candidate"}`` until a maintainer accepts them;
+candidates are not loaded. ``code_neighbors`` and rules are the memory snapshot at
 ``fixture_ref``, so the fix cannot leak into retrieval.
 
 Fixtures must be synthetic or permissively licensed: never private code or tenant data.
@@ -54,12 +56,17 @@ class EvalCase:
 
 
 def load_cases(root: Path, suites: list[str] | None = None) -> list[EvalCase]:
+    """Load cases, leaving out mined candidates a maintainer has not accepted yet
+    (``curation.status == "candidate"``, see :mod:`harness.evals.mine`)."""
     out = []
     for path in sorted(root.glob("*/*.json")):
         suite = path.parent.name
         if suites and suite not in suites:
             continue
-        out.append(EvalCase(suite=suite, name=path.stem, data=json.loads(path.read_text())))
+        data = json.loads(path.read_text())
+        if (data.get("curation") or {}).get("status") == "candidate":
+            continue
+        out.append(EvalCase(suite=suite, name=path.stem, data=data))
     return out
 
 
@@ -87,7 +94,10 @@ def materialize(case: EvalCase) -> tuple[str, str, str, tempfile.TemporaryDirect
     """Return ``(remote, base_sha, head_sha, tmpdir)`` for the case's fixture."""
     fx = case.data["fixture"]
     if fx["type"] == "git":
-        return fx["repo"], fx["base"], fx["head"], None
+        repo = fx["repo"]
+        if "://" not in repo and Path(repo).expanduser().is_dir():  # a plain local path
+            repo = Path(repo).expanduser().resolve().as_uri()
+        return repo, fx["base"], fx["head"], None
     tmp = tempfile.TemporaryDirectory(prefix="harness-eval-")
     root = Path(tmp.name)
     _git(root, "init", "--quiet", "-b", "main", ".")

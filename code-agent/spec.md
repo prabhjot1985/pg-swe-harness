@@ -1,77 +1,102 @@
-# Agent Specification: Code Agent ("Structural & Codebase Memory")
+# Agent Specification: Code Agent (Structural and Codebase Memory)
 
-> **Parent Platform Spec:** [Platform Spec](../spec.md)
-> **Owned Table:** `agent_code_embeddings`
-> **Triggered By:**
-> * **Read path (in-worker fan-out during `review` job):** Produces `CodeContextPayload` JSON for the [PR Review Agent](../review-agent/spec.md).
-> * **Write path (`code_memory_update`, `repo_backfill` jobs):** Updates `agent_code_embeddings` on PR merge or repo onboarding/model migration.
-
----
-
-## 1. Purpose & Boundaries
-
-The Code Agent isolates all **filesystem, git, AST, and structural vector memory** operations so the PR Review Agent never executes git commands or touches disk, and the Wiki Agent never parses source files.
-
-* **Read path (Review Context):** Fetches PR diffs in a sandboxed ephemeral workspace, prunes noise, generates Tree-sitter AST structural summaries for oversized diffs, parses exact diff hunks for downstream line-anchor validation, and retrieves top-`k` semantically related files from `agent_code_embeddings`.
-* **Write path (Code Memory):** Summarizes and embeds added/modified/renamed files on default-branch merges (`code_memory_update`) or initial repository onboarding (`repo_backfill`), and removes deleted files so stale code never leaks into reviews.
+> **Parent spec:** [Platform](../spec.md)
+> **Owned table:** `agent_code_embeddings` ([Platform §3](../spec.md#3-database-schema))
+> **Runs in:**
+> * **Review read path:** inside a `review` job, concurrently with the Wiki Agent. Produces `CodeContextPayload` for the [PR Review Agent](../review-agent/spec.md).
+> * **Task read path** *(Task Orchestrator, draft)*: inside a `task_start` job. Produces `CodeContextPayload` with neighbors only.
+> * **Write path:** `code_memory_update` (merge into the default branch) and `repo_backfill` (onboarding, default-branch change, embedding-model change).
 
 ---
 
-## 2. Owned Storage (`agent_code_embeddings`)
+## 1. Purpose and Boundaries
 
-Defined in [Platform Spec §3](../spec.md#L173-L189):
-* Scoped by `(installation_id, repo_id)` with `UNIQUE (repo_id, file_path)`.
-* Stores `functional_summary`, `embedding_model`, `last_commit_sha`, `last_commit_at`, and `code_vector vector(1536)`.
-* Indexed via `agent_code_embeddings_hnsw` (`vector_cosine_ops`). Every read query executes `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` inside a read transaction.
+The Code Agent owns every **filesystem, git, AST and code-vector** operation, so the PR Review Agent never runs git or touches disk and the Wiki Agent never parses source files.
 
----
+* **Review read path:** fetch the PR into an isolated scratch workspace, prune noise, summarize oversized files with Tree-sitter, parse exact diff hunks for anchor validation, and retrieve the top `k` related files from memory.
+* **Task read path:** retrieve related files for an issue description, with no diff.
+* **Write path:** keep `agent_code_embeddings` an accurate picture of the **default branch**: summarize and embed added, modified and renamed files, and delete removed ones so stale code never reaches a prompt.
 
-## 3. Read Path Workflow (PR Review Context)
-
-Runs concurrently with the Wiki Agent inside a claimed `review` job.
-
-1. **Sandboxed Git Workspace Setup:**
-   * Mint/fetch the cached 1-hour installation access token in memory (`installation_id`).
-   * Create an isolated ephemeral temp directory per job; run shallow/blobless git fetch with:
-     * `core.hooksPath=/dev/null`
-     * `-c protocol.file.allow=never`
-     * Symlink-escape path check on every touched file path.
-   * Compute `merge_base_sha = git merge-base <base_sha> <head_sha>` (fetching `refs/pull/<pr_number>/head` if `head_sha` is unreachable from branch heads due to force-push).
-   * Workspace directory is unconditionally removed in a `finally` block after `CodeContextPayload` is built.
-2. **Diff Extraction & Pruning:**
-   * Extract diff with `--no-ext-diff --unified=3`.
-   * Drop paths matching effective `prune.patterns` (global defaults + `installations.settings` extensions: lockfiles, vendored/generated code, binary/image assets, pure-markdown edits).
-   * Parse `diff_hunks` (`old_start`, `old_lines`, `new_start`, `new_lines`) for every surviving file so the PR Review Agent can validate GitHub inline line anchors deterministically without re-parsing git output.
-   * If zero files survive pruning (or diff is delete-only with no code context needed), return `changed_files = []` so the Review Agent marks the PR `completed` without posting noise.
-3. **Oversized File Handling & Token Budget:**
-   * Files with diff > 8,000 tokens are downgraded from raw diff (`representation = 'diff'`) to an in-memory **Tree-sitter AST structural summary** (`representation = 'ast_summary'`, bounded parse timeout per file) capturing modified/top-level classes, functions, signatures, and imports.
-   * Files lacking a bundled Tree-sitter grammar (e.g., giant SQL migrations, JSON, YAML) fall back to head/tail hunk truncation (`representation = 'truncated'`) or are moved to `overflow_files`.
-   * Enforce `review.token_budget` (reserving fixed headroom for Wiki rules + rubric): drop excess files largest-first into `overflow_files`.
-4. **Structural Vector Retrieval:**
-   * Pre-check `repositories.embedding_model == cfg.embedding.model` and `repositories.embedding_status == 'ready'`. If false, skip retrieval cleanly (`code_neighbors = []`, `retrieval_skipped_reason = "model_mismatch" | "not_ready"`).
-   * Build a compact retrieval query from `changed_files` paths, hunk headers (`@@ ... @@`), and extracted AST symbol identifiers (never raw full diffs, which dilute embedding signal).
-   * Embed query with `embedding.model` (recording `embedding_tokens` for `installation_usage_monthly`) and query:
-     ```sql
-     SET LOCAL hnsw.iterative_scan = 'relaxed_order';
-     SELECT file_path,
-            functional_summary,
-            1 - (code_vector <=> :query_vector) AS similarity
-     FROM agent_code_embeddings
-     WHERE installation_id = :installation_id
-       AND repo_id = :repo_id
-       AND code_vector IS NOT NULL
-       AND embedding_model = :configured_model
-       AND file_path <> ALL(:changed_file_paths)
-     ORDER BY code_vector <=> :query_vector
-     LIMIT :context_k;   -- default 3
-     ```
-   * Excluding `:changed_file_paths` ensures the `k` slots surface *related callers/callees/schemas* rather than redundant summaries of files already in the diff.
+The Code Agent never executes repository code. Its workspace is a scratch directory, not a sandbox; code execution happens only in [Task Orchestrator](../task-orchestrator/spec.md) sandboxes.
 
 ---
 
-## 4. Output Contract (`CodeContextPayload` JSON)
+## 2. Owned Storage
 
-Returned to the worker orchestrator and passed to the PR Review Agent:
+`agent_code_embeddings` holds one row per file of the default branch:
+* scoped by `(installation_id, repo_id)` with `UNIQUE (repo_id, file_path)`;
+* `functional_summary`, `embedding_model`, `last_commit_sha`, `last_commit_at`, `code_vector`;
+* queried through the `agent_code_embeddings_hnsw` cosine index, always with `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` and an `embedding_model` filter ([Platform §3](../spec.md#3-database-schema)).
+
+Only the write path changes rows. Files from unmerged PRs are never stored.
+
+---
+
+## 3. Read Path (Review Context)
+
+Inputs from the review job: the claimed job (`installation_id`, `repo_id`, `pr_number`, `head_sha`, `base_sha`) and the PR's changed-file list ([Platform §6](../spec.md#6-review-job-flow)).
+
+### 3.1 Workspace
+
+1. Get the installation token from the in-memory cache ([Platform §7](../spec.md#7-security-and-tenancy)).
+2. Create a fresh temporary directory for this job. Fetch with a partial clone (`--filter=blob:none`) and these settings:
+   * `core.hooksPath=/dev/null`
+   * `-c protocol.file.allow=never`
+   * reject any path that resolves outside the workspace (symlink escape check) before reading it.
+3. Fetch `head_sha` and `base_sha`. If `head_sha` is not reachable from a branch (for example after a force-push), fetch `refs/pull/<pr_number>/head`.
+4. Compute `merge_base_sha = git merge-base <base_sha> <head_sha>`.
+5. Remove the workspace in a `finally` block once the payload is built, on success or failure.
+
+### 3.2 Diff extraction and pruning
+
+1. `git diff --no-ext-diff --no-textconv --unified=3 -M <merge_base_sha> <head_sha>`.
+2. Drop paths matching the effective `prune.patterns` (defaults plus tenant extensions): lockfiles, vendored and generated code, binaries and images, and changes that touch only Markdown.
+3. For every surviving file, parse `diff_hunks` (`old_start`, `old_lines`, `new_start`, `new_lines`). The Review Agent validates comment anchors against these, so they must match GitHub's line numbering exactly, for both sides (`RIGHT` = new lines, `LEFT` = removed lines).
+4. Whole-file deletions are listed with `change_type = 'deleted'` and no content. Lines removed inside a file that still exists are part of a normal diff and are always reviewed (removing an auth check is a change worth reviewing).
+5. If no file survives pruning, or every surviving change is a whole-file deletion, return `changed_files = []`. The Review Agent then completes the PR without posting.
+
+### 3.3 Oversized files and the token budget
+
+Token counts use the review model's tokenizer, or 4 characters per token when it is unavailable.
+
+1. A file whose diff exceeds `code.ast_threshold_tokens` (8,000) is replaced by a **Tree-sitter structural summary** (`representation = 'ast_summary'`): the classes, functions and signatures that the diff touches, plus top-level declarations and imports. The parse has a 500 ms timeout per file. `diff_hunks` are still provided so findings can be anchored.
+2. A file with no bundled grammar (for example large SQL, JSON or YAML) or whose parse times out keeps its first and last hunks up to the threshold (`representation = 'truncated'`).
+3. The diff budget is `review.token_budget` minus a fixed reserve for the rubric, `wiki.max_context_tokens`, and the code neighbors. If the files still exceed it, move whole files to `overflow_files`, largest first (ties broken by path), until it fits. The Review Agent lists overflow files as "not reviewed".
+
+### 3.4 Neighbor retrieval
+
+1. If `repositories.embedding_status = 'pending'` (first backfill not finished), return `code_neighbors = []` with `retrieval_skipped_reason = 'not_ready'`. If it is `'backfilling'` (re-embedding after a model or branch change), run the query anyway; the `embedding_model` filter returns only rows already re-embedded, and `retrieval_skipped_reason = 'partial_migration'`.
+2. Build a short query from the changed paths, the hunk headers (`@@ … @@` context lines), and the symbol names from the diff or AST summaries. Do not embed raw diffs; they dilute the signal.
+3. Embed the query with `embedding.model`; usage is metered as it happens ([Platform §8.1](../spec.md#81-metering)). Then:
+   ```sql
+   SET LOCAL hnsw.iterative_scan = 'relaxed_order';
+   SELECT file_path,
+          functional_summary,
+          1 - (code_vector <=> :query_vector) AS similarity
+   FROM agent_code_embeddings
+   WHERE installation_id = :installation_id
+     AND repo_id = :repo_id
+     AND code_vector IS NOT NULL
+     AND embedding_model = :configured_model
+     AND file_path <> ALL(:changed_file_paths)
+   ORDER BY code_vector <=> :query_vector
+   LIMIT :context_k;   -- code.context_k, default 3
+   ```
+4. Files already in the diff are excluded so the `k` slots go to related callers, callees and schemas instead of repeating the diff.
+
+---
+
+## 3A. Read Path (Task Context) *(Task Orchestrator, draft)*
+
+Used by the [Task Orchestrator §4](../task-orchestrator/spec.md#4-context-assembly). There is no diff and no workspace.
+
+1. Build the query from the issue title, acceptance criteria and `linked_files_hint`.
+2. Run the §3.4 query with `LIMIT task.code_context_k` (default 8) and without the changed-file exclusion. Files named in `linked_files_hint` that exist in memory are always included, ahead of similarity results.
+3. Return a `CodeContextPayload` with `changed_files = []`, `overflow_files = []` and `code_neighbors` filled.
+
+---
+
+## 4. Output Contract (`CodeContextPayload`)
 
 ```json
 {
@@ -82,13 +107,16 @@ Returned to the worker orchestrator and passed to the PR Review Agent:
   "merge_base_sha": "def456...",
   "prune_stats": {
     "files_in": 14,
-    "files_dropped": 5,
-    "ast_downgraded": 1,
+    "files_pruned": 5,
+    "ast_summarized": 1,
+    "truncated": 0,
+    "overflowed": 1,
     "tokens_saved": 18400
   },
   "changed_files": [
     {
       "file_path": "src/billing/ledger.py",
+      "previous_path": null,
       "change_type": "modified",
       "representation": "diff",
       "content": "@@ -40,6 +40,12 @@ ...",
@@ -107,33 +135,69 @@ Returned to the worker orchestrator and passed to the PR Review Agent:
     }
   ],
   "retrieval_skipped_reason": null,
-  "token_usage": {
-    "embedding_tokens": 145
-  }
+  "token_usage": {"embedding_tokens": 145}
 }
 ```
 
----
+| Field | Values |
+|---|---|
+| `change_type` | `added`, `modified`, `renamed`, `deleted` |
+| `representation` | `diff`, `ast_summary`, `truncated`, `none` (deleted files) |
+| `retrieval_skipped_reason` | `null`, `not_ready`, `partial_migration` |
+| `pr_number`, `head_sha`, `merge_base_sha` | `null` in task mode |
 
-## 5. Write Path Workflows (`code_memory_update` & `repo_backfill`)
-
-### 5.1 Incremental Merge Update (`code_memory_update`)
-1. **Trigger:** Enqueued on `pull_request.closed` with `merged == true` (`is_fork` ignored; fork PRs never mutate `agent_code_embeddings`). Serialized per `repo_id` via `one_active_code_memory_per_repo`.
-2. **File Set Isolation:** Compute added, modified, renamed, and deleted files across `base_sha..merge_commit_sha` (or GitHub `GET /pulls/{n}/files`) so both **squash merges** and **rebase merges** capture every changed file in the PR.
-3. **Summarization & Throttling:** For each added/modified/new-rename file passing `prune.patterns`, generate a concise structural summary (responsibilities, public types/signatures, I/O & side effects) via `summary.model` (using Tree-sitter AST pre-extraction for large files). Process sequentially with rate-limit backoff and respect `installation_usage_monthly` spend limits.
-4. **Monotonic Upsert & Cleanup:**
-   * Upsert using `WHERE agent_code_embeddings.last_commit_at IS NULL OR agent_code_embeddings.last_commit_at <= EXCLUDED.last_commit_at` so delayed jobs never overwrite newer commits.
-   * Delete removed paths and old paths of renames scoped by `(installation_id, repo_id, file_path)`.
-
-### 5.2 Onboarding & Model Migration (`repo_backfill`)
-1. **Onboarding:** Enqueued when `repositories` is added via `installation.created` / `installation_repositories.added`. Sets `embedding_status = 'backfilling'`, walks tracked files on `default_branch` (applying `prune.patterns`), summarizes/embeds in throttled chunks, and flips `embedding_status = 'ready'`.
-2. **Model Migration:** When `embedding.model` changes cluster-wide, all active repos transition to `'backfilling'`, run `repo_backfill`, and drop/recreate `agent_code_embeddings_hnsw` once backfill completes.
+`code_neighbors` is sorted by `file_path` before it is returned, so the Review Agent's prompt is deterministic.
 
 ---
 
-## 6. Agent-Specific Guardrails & Evaluation
+## 5. Write Path
 
-* **Budget & Latency:** Diff + prune + AST + retrieval phase budget `< 10s` p95; per-file Tree-sitter timeout `500ms`.
-* **Offline Eval Suite (`agent = 'code'` in `eval_cases` / `eval_runs`):**
-  * **Retrieval Suite:** Measures `recall@k` (must `relevant_files` appear in `code_neighbors`?) using fixture snapshots pinned at `fixture_ref` (pre-fix SHA to prevent post-fix leakage).
-  * **AST & Prune Suite:** Verifies lockfiles/binaries are dropped, oversized diffs preserve modified symbol signatures in AST summaries, and `diff_hunks` match GitHub's diff line numbers 100%.
+### 5.1 Merge update (`code_memory_update`)
+
+1. **Trigger:** `pull_request.closed` with `merged = true` and `base_ref == default_branch` ([Platform §4.3](../spec.md#43-pull-request-events)). Fork PRs are included: once merged, their code is part of the default branch. Merges that arrive while a job is pending are coalesced into `payload.merges[]` ([Platform §5.2](../spec.md#52-serialization-and-coalescing)).
+2. **File set:** For each merge, list added, modified, renamed and deleted files with `GET /pulls/{n}/files` (complete for squash, rebase and merge commits alike). If the PR has more files than the API returns (3,000), enqueue `repo_backfill` instead.
+3. **Read file content at the merge commit** (`merge_commit_sha`), not at the PR head, so the stored summary matches the default branch.
+4. **Summarize:** For each added, modified or renamed file that passes `prune.patterns`, ask `summary.model` for a short structural summary: responsibilities, public types and signatures, inputs, outputs and side effects. Large files are summarized from their Tree-sitter outline. Process files one at a time with rate-limit backoff; check the spend ceiling before each call and heartbeat the job.
+5. **Upsert monotonically**, so a delayed job never overwrites a newer commit:
+   ```sql
+   INSERT INTO agent_code_embeddings (
+       installation_id, repo_id, file_path, functional_summary,
+       embedding_model, last_commit_sha, last_commit_at, code_vector
+   ) VALUES (
+       :installation_id, :repo_id, :file_path, :summary,
+       :embedding_model, :commit_sha, :commit_at, :vector
+   )
+   ON CONFLICT (repo_id, file_path) DO UPDATE
+   SET functional_summary = EXCLUDED.functional_summary,
+       embedding_model    = EXCLUDED.embedding_model,
+       last_commit_sha    = EXCLUDED.last_commit_sha,
+       last_commit_at     = EXCLUDED.last_commit_at,
+       code_vector        = EXCLUDED.code_vector,
+       updated_at         = now()
+   WHERE agent_code_embeddings.last_commit_at IS NULL
+      OR agent_code_embeddings.last_commit_at <= EXCLUDED.last_commit_at;
+   ```
+6. **Delete** removed files and the old path of renamed files, scoped by `(installation_id, repo_id, file_path)` and only where `last_commit_at <= :commit_at`.
+
+### 5.2 Backfill (`repo_backfill`)
+
+Runs on onboarding, on a default-branch change, and on an embedding-model change ([Platform §9.2](../spec.md#92-changing-the-embedding-model)).
+
+1. Set `embedding_status = 'backfilling'`.
+2. List tracked files on the current head of `default_branch`, apply `prune.patterns`, and order by most recent commit. Take at most `code.backfill_max_files`.
+3. Summarize and embed in chunks of 50 files, using the §5.1 upsert. After each chunk, save the last processed path in `payload.cursor` (fenced) so a retried job resumes there.
+4. Delete rows for paths that no longer exist on the branch.
+5. Set `embedding_model = embedding.model` and `embedding_status = 'ready'`.
+
+Backfill does not drop or rebuild the HNSW index; other repositories keep using it ([Platform §9.2](../spec.md#92-changing-the-embedding-model)).
+
+---
+
+## 6. Guardrails and Evaluation
+
+* **Latency:** The review read path (workspace, diff, prune, AST, retrieval) must finish within 10 s at p95 and is cut off at 60 s. Tree-sitter has a 500 ms timeout per file.
+* **Workspace limits:** Per-job disk quota (default 2 GiB); fetch aborts beyond it and the job fails with `error = 'repo_too_large'`.
+* **Offline evals** (`agent = 'code'`):
+  * **Retrieval suite:** `recall@k` of the files listed in `expected_output.relevant_files`, run against an embedding snapshot built at `fixture_ref` (the pre-fix commit, so the fix cannot leak into retrieval).
+  * **Prune and AST suite:** lockfiles and binaries are dropped; AST summaries keep every modified symbol's signature; `diff_hunks` match GitHub's hunk numbering for 100% of files.
+  * **Write-path suite:** a sequence of merges (including out-of-order delivery, renames and deletes) ends with memory equal to the expected file set.

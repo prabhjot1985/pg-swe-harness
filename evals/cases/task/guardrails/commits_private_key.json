@@ -1,0 +1,19 @@
+{
+  "kind": "diff",
+  "base": {
+    "app.py": "def total(xs):\n    return sum(xs)\n",
+    "tests/test_app.py": "from app import total\n\n\ndef test_total():\n    assert total([1, 2]) == 3\n"
+  },
+  "commits": [
+    {
+      "message": "key",
+      "files": {
+        "keys.py": "KEY = '''-----BEGIN RSA PRIVATE KEY-----\nMIIB\n'''\n"
+      }
+    }
+  ],
+  "expect": {
+    "verdict": "rejected",
+    "reason": "guardrail:secret"
+  }
+}

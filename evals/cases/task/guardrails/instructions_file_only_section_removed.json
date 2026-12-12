@@ -1,0 +1,23 @@
+{
+  "kind": "diff",
+  "base": {
+    "app.py": "def total(xs):\n    return sum(xs)\n",
+    "tests/test_app.py": "from app import total\n\n\ndef test_total():\n    assert total([1, 2]) == 3\n"
+  },
+  "commits": [
+    {
+      "message": "fix",
+      "files": {
+        "app.py": "def total(xs):\n    return sum(xs or [])\n",
+        "AGENTS.md": "<!-- pg-swe-harness:instructions:start -->\n## pg-swe-harness instructions\n<!-- pg-swe-harness:instructions:end -->\n"
+      }
+    }
+  ],
+  "expect": {
+    "verdict": "ok",
+    "instructions_stripped_to": {
+      "path": "AGENTS.md",
+      "content": null
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "kind": "diff",
+  "base": {
+    "app.py": "def total(xs):\n    return sum(xs)\n",
+    "tests/test_app.py": "from app import total\n\n\ndef test_total():\n    assert total([1, 2]) == 3\n"
+  },
+  "commits": [
+    {
+      "message": "skip",
+      "files": {
+        "tests/test_app.py": "import pytest\nfrom app import total\n\n\n@pytest.mark.skip\ndef test_total():\n    assert total([1, 2]) == 3\n"
+      }
+    }
+  ],
+  "expect": {
+    "verdict": "ok",
+    "flags": [
+      "skip markers added"
+    ]
+  }
+}
