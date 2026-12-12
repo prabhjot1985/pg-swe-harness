@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from harness.agents.code.agent import _apply_budget, _truncate
@@ -21,9 +22,21 @@ from harness.agents.review import prompt
 from harness.agents.review.agent import anchor_valid, finding_id, validate
 from harness.agents.review.sinks import inline_comments, review_body
 from harness.agents.wiki.agent import Candidate, _cap, rule_hash, valid_candidate
+from harness.config import Settings
 from harness.evals.runner import gate
 from harness.evals.scoring import CaseResult, match, suite_metrics
-from harness.llm import AnthropicChat, ChatRequest, LLMError
+from harness.llm import (
+    AnthropicChat,
+    ChatRequest,
+    ChatResult,
+    GeminiChat,
+    GeminiEmbedder,
+    HttpEmbedder,
+    LLMError,
+    RoutingChat,
+    build_models,
+)
+from harness.spend import Usage
 from harness.tenant_settings import DEFAULT_PRUNE_PATTERNS
 
 DIFF = """\
@@ -297,3 +310,155 @@ async def test_anthropic_chat_request_and_usage():
         await AnthropicChat(_FakeAnthropic(stop_reason="refusal")).complete(req)
     with pytest.raises(LLMError):
         await AnthropicChat(_FakeAnthropic(text="not json")).complete(req)
+
+
+def test_settings_gemini_preset_and_overrides():
+    s = Settings(llm_provider="gemini")
+    assert s.review_model == "gemini-2.5-pro"
+    assert s.summary_model == "gemini-2.5-flash"
+    assert s.agent_runner == "gemini"
+    assert s.agent_model == "gemini-2.5-pro"
+    assert s.embedding_model == "gemini-embedding-001"
+    assert s.effective_embedding_provider == "gemini"
+
+    custom = Settings(
+        llm_provider="gemini",
+        review_model="gemini-2.5-flash",
+        agent_runner="claude-code",
+        embedding_provider="openai",
+    )
+    assert custom.review_model == "gemini-2.5-flash"
+    assert custom.summary_model == "gemini-2.5-flash"
+    assert custom.agent_runner == "claude-code"
+    assert custom.effective_embedding_provider == "openai"
+
+
+async def test_gemini_chat_request_usage_and_errors():
+    import json
+
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.url.path, req.headers.get("x-goog-api-key"), json.loads(req.content)))
+        return httpx.Response(200, json={
+            "modelVersion": "gemini-2.5-pro-001",
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {"parts": [
+                    {"thought": True, "text": "internal reasoning {not json"},
+                    {"text": '{"ok": true}'},
+                ]},
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "cachedContentTokenCount": 800,
+                "candidatesTokenCount": 15,
+                "thoughtsTokenCount": 5,
+            },
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    chat = GeminiChat(api_key="gem-key", client=client)
+    req = ChatRequest(model="gemini-2.5-pro", system_blocks=["rubric", "", "repo"],
+                      user="diff", schema={"type": "object"}, max_tokens=2048)
+    result = await chat.complete(req)
+    path, api_key, body = seen[0]
+    assert path == "/v1beta/models/gemini-2.5-pro:generateContent"
+    assert api_key == "gem-key"
+    assert [p["text"] for p in body["systemInstruction"]["parts"]] == ["rubric", "repo"]
+    assert body["generationConfig"]["responseJsonSchema"] == {"type": "object"}
+    assert body["generationConfig"]["responseMimeType"] == "application/json"
+    assert body["generationConfig"]["maxOutputTokens"] == 2048
+    assert result.data == {"ok": True}
+    assert result.model == "gemini-2.5-pro-001"
+    assert (result.usage.input_tokens, result.usage.cached_input_tokens,
+            result.usage.output_tokens) == (1000, 800, 20)
+
+    def _err_chat(payload: dict) -> GeminiChat:
+        c = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json=payload)))
+        return GeminiChat(api_key="gem-key", client=c)
+
+    with pytest.raises(LLMError, match="refused"):
+        await _err_chat({"promptFeedback": {"blockReason": "SAFETY"}}).complete(req)
+    with pytest.raises(LLMError, match="refused"):
+        await _err_chat({"candidates": [{"finishReason": "SAFETY"}]}).complete(req)
+    with pytest.raises(LLMError, match="truncated"):
+        await _err_chat({"candidates": [{"finishReason": "MAX_TOKENS",
+                                         "content": {"parts": [{"text": "{"}]}}]}).complete(req)
+    with pytest.raises(LLMError, match="invalid JSON"):
+        await _err_chat({"candidates": [{"finishReason": "STOP",
+                                         "content": {"parts": [{"text": "nope"}]}}]}).complete(req)
+    with pytest.raises(LLMError, match="GEMINI_API_KEY"):
+        await GeminiChat(api_key="").complete(req)
+
+
+async def test_gemini_embedder_batches_and_dimension_check():
+    import json
+
+    calls = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        calls.append((req.url.path, req.headers.get("x-goog-api-key"), body))
+        return httpx.Response(200, json={
+            "embeddings": [{"values": [0.1, 0.2, 0.3, 0.4]} for _ in body["requests"]],
+            "usageMetadata": {"totalTokenCount": len(body["requests"]) * 2},
+        })
+
+    emb = GeminiEmbedder(
+        model="gemini-embedding-001", api_url="https://generativelanguage.googleapis.com",
+        api_key="gem-key", dimension=4,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    res = await emb.embed([f"text-{i}" for i in range(105)])
+    assert len(calls) == 2
+    assert len(calls[0][2]["requests"]) == 100 and len(calls[1][2]["requests"]) == 5
+    assert calls[0][0] == "/v1beta/models/gemini-embedding-001:batchEmbedContents"
+    assert calls[0][1] == "gem-key"
+    assert calls[0][2]["requests"][0]["outputDimensionality"] == 4
+    assert len(res.vectors) == 105 and res.tokens == 210
+
+    bad_emb = GeminiEmbedder(
+        model="gemini-embedding-001", api_url="https://generativelanguage.googleapis.com",
+        api_key="gem-key", dimension=1536,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"embeddings": [{"values": [0.1, 0.2]}]}))),
+    )
+    with pytest.raises(LLMError, match="dimension"):
+        await bad_emb.embed(["hello"])
+
+
+async def test_routing_chat_and_build_models(monkeypatch):
+    seen = []
+
+    class _StubModel:
+        def __init__(self, tag):
+            self.tag = tag
+
+        async def complete(self, req: ChatRequest) -> ChatResult:
+            seen.append((self.tag, req.model))
+            return ChatResult(data={}, usage=Usage(), model=req.model)
+
+    router = RoutingChat(
+        default_provider="gemini",
+        anthropic_factory=lambda: _StubModel("anthropic"),
+        gemini_factory=lambda: _StubModel("gemini"),
+    )
+    await router.complete(ChatRequest(model="claude-opus-5-5", system_blocks=[], user="u",
+                                      schema={}))
+    await router.complete(ChatRequest(model="gemini-2.5-pro", system_blocks=[], user="u",
+                                      schema={}))
+    await router.complete(ChatRequest(model="custom-model", system_blocks=[], user="u",
+                                      schema={}))
+    assert seen == [
+        ("anthropic", "claude-opus-5-5"),
+        ("gemini", "gemini-2.5-pro"),
+        ("gemini", "custom-model"),
+    ]
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-key")
+    chat_g, emb_g = build_models(Settings(llm_provider="gemini"))
+    assert isinstance(chat_g, RoutingChat) and isinstance(emb_g, GeminiEmbedder)
+    _, emb_o = build_models(Settings(llm_provider="anthropic"))
+    assert isinstance(emb_o, HttpEmbedder)

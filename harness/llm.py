@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -118,8 +120,86 @@ class AnthropicChat:
         return ChatResult(data=data, usage=usage, model=served_by)
 
 
+_GEMINI_REFUSAL_REASONS = frozenset({
+    "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+})
+_GEMINI_BATCH_LIMIT = 100
+
+
+def _read_key(path: str | None, env: str) -> str:
+    if path:
+        return Path(path).read_text().strip()
+    return os.environ.get(env, "")
+
+
+class GeminiChat:
+    """Google Gemini chat backend via ``generateContent`` REST API."""
+
+    def __init__(self, *, api_key: str,
+                 api_url: str = "https://generativelanguage.googleapis.com",
+                 client: httpx.AsyncClient | None = None):
+        self._key = api_key
+        self._url = api_url.rstrip("/")
+        self._client = client or httpx.AsyncClient(timeout=120)
+
+    async def complete(self, req: ChatRequest) -> ChatResult:
+        if not self._key:
+            raise LLMError("GEMINI_API_KEY is not configured")
+        payload: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": [{"text": req.user}]}],
+            "generationConfig": {
+                "maxOutputTokens": req.max_tokens,
+                "temperature": 0,
+                "responseMimeType": "application/json",
+                "responseJsonSchema": req.schema,
+            },
+        }
+        system_parts = [{"text": block} for block in req.system_blocks if block]
+        if system_parts:
+            payload["systemInstruction"] = {"parts": system_parts}
+
+        resp = await self._client.post(
+            f"{self._url}/v1beta/models/{req.model}:generateContent",
+            headers={"x-goog-api-key": self._key},
+            json=payload,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+
+        prompt_feedback = body.get("promptFeedback") or {}
+        if prompt_feedback.get("blockReason"):
+            raise LLMError("model refused the request")
+        candidates = body.get("candidates") or []
+        if not candidates:
+            raise LLMError("model returned no candidates")
+        cand = candidates[0]
+        finish = cand.get("finishReason")
+        if finish in _GEMINI_REFUSAL_REASONS:
+            raise LLMError("model refused the request")
+        if finish == "MAX_TOKENS":
+            raise LLMError("model output truncated at max_tokens")
+
+        parts = (cand.get("content") or {}).get("parts") or []
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise LLMError(f"model returned invalid JSON: {exc}") from None
+
+        u = body.get("usageMetadata") or {}
+        prompt_tokens = int(u.get("promptTokenCount") or 0)
+        cached_tokens = int(u.get("cachedContentTokenCount") or 0)
+        output_tokens = int(u.get("candidatesTokenCount") or 0) + int(
+            u.get("thoughtsTokenCount") or 0
+        )
+        usage = Usage(input_tokens=prompt_tokens, cached_input_tokens=cached_tokens,
+                      output_tokens=output_tokens)
+        served_by = body.get("modelVersion") or req.model
+        return ChatResult(data=data, usage=usage, model=served_by)
+
+
 # ---------------------------------------------------------------------------
-# Embeddings (OpenAI-compatible /v1/embeddings)
+# Embeddings (OpenAI-compatible /v1/embeddings and Gemini batchEmbedContents)
 # ---------------------------------------------------------------------------
 
 class HttpEmbedder:
@@ -146,13 +226,99 @@ class HttpEmbedder:
         return EmbedResult(vectors, int((body.get("usage") or {}).get("total_tokens", 0)))
 
 
+class GeminiEmbedder:
+    """Google Gemini embeddings via ``batchEmbedContents`` with ``outputDimensionality``."""
+
+    def __init__(self, *, model: str, api_url: str, api_key: str, dimension: int,
+                 client: httpx.AsyncClient | None = None):
+        self.model = model
+        self._url = f"{api_url.rstrip('/')}/v1beta/models/{model}:batchEmbedContents"
+        self._key = api_key
+        self._dimension = dimension
+        self._client = client or httpx.AsyncClient(timeout=30)
+
+    async def embed(self, texts: list[str]) -> EmbedResult:
+        if not texts:
+            return EmbedResult([], 0)
+        if not self._key:
+            raise LLMError("GEMINI_API_KEY is not configured")
+        vectors: list[list[float]] = []
+        total_tokens = 0
+        for i in range(0, len(texts), _GEMINI_BATCH_LIMIT):
+            chunk = texts[i : i + _GEMINI_BATCH_LIMIT]
+            requests = [
+                {
+                    "model": f"models/{self.model}",
+                    "content": {"parts": [{"text": t}]},
+                    "outputDimensionality": self._dimension,
+                }
+                for t in chunk
+            ]
+            resp = await self._client.post(
+                self._url, headers={"x-goog-api-key": self._key},
+                json={"requests": requests},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            chunk_vecs = [e["values"] for e in body["embeddings"]]
+            if len(chunk_vecs) != len(chunk) or any(
+                len(v) != self._dimension for v in chunk_vecs
+            ):
+                raise LLMError("embedding dimension does not match embedding.dimension")
+            vectors.extend(chunk_vecs)
+            meta_tokens = (body.get("usageMetadata") or {}).get("totalTokenCount")
+            if meta_tokens is not None:
+                total_tokens += int(meta_tokens)
+            else:
+                total_tokens += max(1, sum(len(t) for t in chunk) // 4)
+        return EmbedResult(vectors, total_tokens)
+
+
+class RoutingChat:
+    """Route chat calls to Anthropic or Gemini based on model prefix or default provider."""
+
+    def __init__(self, *, default_provider: str,
+                 anthropic_factory: Callable[[], ChatModel],
+                 gemini_factory: Callable[[], ChatModel]):
+        self._default = default_provider
+        self._factories = {"anthropic": anthropic_factory, "gemini": gemini_factory}
+        self._backends: dict[str, ChatModel] = {}
+
+    def _backend_for(self, model: str) -> ChatModel:
+        if model.startswith("gemini"):
+            provider = "gemini"
+        elif model.startswith("claude"):
+            provider = "anthropic"
+        else:
+            provider = self._default
+        if provider not in self._backends:
+            self._backends[provider] = self._factories[provider]()
+        return self._backends[provider]
+
+    async def complete(self, req: ChatRequest) -> ChatResult:
+        return await self._backend_for(req.model).complete(req)
+
+
 def build_models(settings: Settings) -> tuple[ChatModel, Embedder]:
-    key = ""
-    if settings.embedding_api_key_path:
-        key = Path(settings.embedding_api_key_path).read_text().strip()
-    embedder = HttpEmbedder(model=settings.embedding_model, api_url=settings.embedding_api_url,
-                            api_key=key, dimension=settings.embedding_dimension)
-    return AnthropicChat(), embedder
+    gemini_key = _read_key(settings.gemini_api_key_path, "GEMINI_API_KEY")
+    chat = RoutingChat(
+        default_provider=settings.llm_provider,
+        anthropic_factory=AnthropicChat,
+        gemini_factory=lambda: GeminiChat(api_key=gemini_key, api_url=settings.gemini_api_url),
+    )
+    if settings.effective_embedding_provider == "gemini":
+        emb_key = gemini_key or _read_key(settings.embedding_api_key_path, "GEMINI_API_KEY")
+        embedder: Embedder = GeminiEmbedder(
+            model=settings.embedding_model, api_url=settings.gemini_api_url,
+            api_key=emb_key, dimension=settings.embedding_dimension,
+        )
+    else:
+        key = _read_key(settings.embedding_api_key_path, "OPENAI_API_KEY")
+        embedder = HttpEmbedder(
+            model=settings.embedding_model, api_url=settings.embedding_api_url,
+            api_key=key, dimension=settings.embedding_dimension,
+        )
+    return chat, embedder
 
 
 # ---------------------------------------------------------------------------

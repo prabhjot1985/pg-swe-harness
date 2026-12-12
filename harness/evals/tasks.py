@@ -263,7 +263,11 @@ def run_sandbox_case(name: str, case: dict, suite: str, settings: Settings,
 def _run_sandbox_case(name: str, case: dict, suite: str, settings: Settings, overrides: dict,
                       fixture: Path, base: str) -> CaseOutcome:
     spec = _offline_spec(case, base, settings, overrides)
-    key_var = "ANTHROPIC_API_KEY" if spec["runner"] == "claude-code" else "OPENAI_API_KEY"
+    key_var = {
+        "claude-code": "ANTHROPIC_API_KEY",
+        "codex": "OPENAI_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+    }.get(spec["runner"], "OPENAI_API_KEY")
     with tempfile.TemporaryDirectory(prefix="harness-taskeval-",
                                      dir=settings.eval_task_workdir) as tmp:
         out_dir = Path(tmp)

@@ -19,7 +19,7 @@ from harness.tenant_settings import TaskSettings
 
 MARKER_START = "<!-- pg-swe-harness:instructions:start -->"
 MARKER_END = "<!-- pg-swe-harness:instructions:end -->"
-INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md", ".openhands/microagents/repo.md")
+INSTRUCTION_FILES = ("CLAUDE.md", "AGENTS.md", "GEMINI.md", ".openhands/microagents/repo.md")
 _SECTION = re.compile(r"\n*" + re.escape(MARKER_START) + r".*?" + re.escape(MARKER_END)
                       + r"\n?", re.DOTALL)
 

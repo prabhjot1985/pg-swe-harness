@@ -18,7 +18,10 @@ x-harness-env: &harness-env
   HARNESS_GITHUB_PRIVATE_KEY_PATH: /run/secrets/github_app_key
   HARNESS_EMBEDDING_API_KEY_PATH: /run/secrets/embedding_api_key
   HARNESS_REVIEW_MODE: ${HARNESS_REVIEW_MODE:-shadow}
+  HARNESS_LLM_PROVIDER: ${HARNESS_LLM_PROVIDER:-anthropic}
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
   HARNESS_TASK_ENABLED: ${HARNESS_TASK_ENABLED:-false}
   HARNESS_SANDBOX_PROVIDER: docker
   HARNESS_SANDBOX_IMAGE: pg-swe-harness/sandbox:dev
@@ -55,9 +58,11 @@ services:
   api:
     build: ../..
     command: ["api", "--port", "8080"]
-    environment:   # on the sandbox network, so no model key
+    environment:   # on the sandbox network, so no model keys
       <<: *harness-env
       ANTHROPIC_API_KEY: ""
+      GEMINI_API_KEY: ""
+      OPENAI_API_KEY: ""
     secrets: [github_app_key]   # mints read-only tokens for sandboxes
     networks: [default, sandbox]
     ports:
@@ -99,6 +104,8 @@ services:
     environment:
       <<: *harness-env
       ANTHROPIC_API_KEY: ""
+      GEMINI_API_KEY: ""
+      OPENAI_API_KEY: ""
     networks: [default, sandbox]
     depends_on:
       migrate:

@@ -11,8 +11,9 @@ import socket
 import uuid
 from decimal import Decimal
 from functools import lru_cache
+from typing import Literal
 
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -47,12 +48,21 @@ class Settings(BaseSettings):
     # Operator API bearer token (spec.md §10).
     admin_token: SecretStr = SecretStr("")
 
+    # Provider preset: 'anthropic' or 'gemini'. Setting HARNESS_LLM_PROVIDER=gemini
+    # switches unset model/runner/embedding defaults to Gemini; explicit overrides still win.
+    llm_provider: Literal["anthropic", "gemini"] = "anthropic"
+    embedding_provider: Literal["auto", "openai", "gemini"] = "auto"
+
     # Embeddings (spec.md §9.1, cluster-wide). Served by an OpenAI-compatible
-    # /v1/embeddings endpoint; the key is read from a file like the App key.
+    # /v1/embeddings endpoint or Gemini's batchEmbedContents endpoint.
     embedding_model: str = "text-embedding-3-small"
     embedding_dimension: int = 1536
     embedding_api_url: str = "https://api.openai.com/v1"
     embedding_api_key_path: str | None = None
+
+    # Gemini API credentials (read from file or GEMINI_API_KEY env var).
+    gemini_api_url: str = "https://generativelanguage.googleapis.com"
+    gemini_api_key_path: str | None = None
 
     # Models (spec.md §9.1). The Anthropic SDK resolves its own credentials
     # (ANTHROPIC_API_KEY or a workload identity); nothing is stored here.
@@ -106,6 +116,11 @@ class Settings(BaseSettings):
         "claude-haiku-5-5": ModelPrice(input=Decimal("0.10"), cached_input=Decimal("0.01"),
                                        output=Decimal("0.50")),
         "text-embedding-3-small": ModelPrice(embedding=Decimal("0.02")),
+        "gemini-2.5-pro": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
+                                     output=Decimal("10.00")),
+        "gemini-2.5-flash": ModelPrice(input=Decimal("0.30"), cached_input=Decimal("0.03"),
+                                       output=Decimal("2.50")),
+        "gemini-embedding-001": ModelPrice(embedding=Decimal("0.15")),
     })
 
     # Evals (spec.md §11).
@@ -121,7 +136,9 @@ class Settings(BaseSettings):
     # Task Orchestrator (task-orchestrator/spec.md §13.1). Caps are the deployment
     # defaults: tenant overrides may lower them, not raise them.
     agent_runner: str = "claude-code"
-    agent_runner_allowlist: list[str] = Field(default_factory=lambda: ["claude-code", "codex"])
+    agent_runner_allowlist: list[str] = Field(
+        default_factory=lambda: ["claude-code", "codex", "gemini"]
+    )
     agent_model: str = "claude-opus-5-5"
     agent_model_allowlist: list[str] = Field(default_factory=list)  # empty: any priced model
     agent_max_turns: int = 200
@@ -171,6 +188,8 @@ class Settings(BaseSettings):
     gateway_anthropic_key_path: str | None = None  # default: ANTHROPIC_API_KEY
     gateway_openai_url: str = "https://api.openai.com/v1"
     gateway_openai_key_path: str | None = None     # default: OPENAI_API_KEY
+    gateway_gemini_url: str = "https://generativelanguage.googleapis.com"
+    gateway_gemini_key_path: str | None = None     # default: GEMINI_API_KEY
     gateway_timeout_s: float = 600.0
 
     # Task evals (task-orchestrator/spec.md §12.4).
@@ -196,6 +215,31 @@ class Settings(BaseSettings):
 
     # Per-pool statement timeout for workers (spec.md §7).
     worker_statement_timeout_ms: int = 15_000
+
+    @model_validator(mode="after")
+    def _apply_provider_defaults(self) -> Settings:
+        if self.llm_provider == "gemini":
+            defaults = {
+                "review_model": "gemini-2.5-pro",
+                "summary_model": "gemini-2.5-flash",
+                "agent_runner": "gemini",
+                "agent_model": "gemini-2.5-pro",
+                "embedding_model": "gemini-embedding-001",
+            }
+            for field_name, value in defaults.items():
+                if field_name not in self.model_fields_set:
+                    setattr(self, field_name, value)
+        return self
+
+    @property
+    def effective_embedding_provider(self) -> Literal["openai", "gemini"]:
+        if self.embedding_provider == "gemini":
+            return "gemini"
+        if self.embedding_provider == "openai":
+            return "openai"
+        if self.llm_provider == "gemini" or self.embedding_model.startswith("gemini-"):
+            return "gemini"
+        return "openai"
 
 
 @lru_cache

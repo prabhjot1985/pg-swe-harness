@@ -170,6 +170,7 @@ async def test_issue_to_draft_pr(client, conn, world, tmp_path, settings):
     assert sandbox_env["HARNESS_GIT_TOKEN"] == "scoped-contents:read"
     assert "run:" in sandbox_env["HTTPS_PROXY"] and "api" in sandbox_env["NO_PROXY"]
     assert "ANTHROPIC_API_KEY" not in sandbox_env
+    assert "GEMINI_API_KEY" not in sandbox_env
     assert gh.labels[(REPO, 12)] == {"agent:working"}
     assert any("already in progress" in c for c in gh.comments_on(REPO, 12))
     run = (await rows(conn, "SELECT * FROM task_runs"))[0]

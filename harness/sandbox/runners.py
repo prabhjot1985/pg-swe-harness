@@ -110,7 +110,58 @@ class Codex:
                             transcript=transcript)
 
 
-RUNNERS = {r.name: r for r in (ClaudeCode(), Codex())}
+class Gemini:
+    name = "gemini"
+    instructions_file = "GEMINI.md"
+    version_command = ["gemini", "--version"]
+    adapter_version = "1"
+
+    def command(self, req: RunnerRequest, *, resume: bool = False) -> list[str]:
+        cmd = ["gemini", "-p", req.prompt, "--output-format", "stream-json",
+               "--model", req.model, "--approval-mode", "yolo"]
+        if resume:
+            cmd += ["--resume", "latest"]
+        return cmd
+
+    def env(self, req: RunnerRequest) -> dict[str, str]:
+        env = {"GEMINI_API_KEY": req.run_token,
+               "GEMINI_TELEMETRY_ENABLED": "false"}
+        if req.gateway_url:
+            env["GOOGLE_GEMINI_BASE_URL"] = f"{req.gateway_url.rstrip('/')}/gemini"
+        return env
+
+    def parse_result(self, transcript: Path, exit_code: int) -> RunnerResult:
+        chunks: list[str] = []
+        usage = {"input": 0, "output": 0}
+        final = None
+        saw_error = False
+        for line in _lines(transcript):
+            kind = line.get("type", "")
+            if kind == "message" and line.get("role") == "assistant":
+                content = line.get("content")
+                if isinstance(content, str) and content:
+                    chunks.append(content)
+            elif kind == "error":
+                saw_error = True
+            elif kind == "result":
+                final = line
+        summary = "".join(chunks)
+        if final is None:
+            reason = "error" if exit_code or saw_error else "completed"
+            return RunnerResult(reason, summary=summary[:20_000], usage=usage,
+                                transcript=transcript)
+        stats = final.get("stats") or {}
+        usage = {
+            "input": int(stats.get("input_tokens") or stats.get("input") or 0),
+            "output": int(stats.get("output_tokens") or stats.get("output") or 0),
+        }
+        status = str(final.get("status") or "").lower()
+        reason = "completed" if status == "success" and exit_code == 0 else "error"
+        return RunnerResult(reason, summary=summary[:20_000], usage=usage,
+                            transcript=transcript)
+
+
+RUNNERS = {r.name: r for r in (ClaudeCode(), Codex(), Gemini())}
 
 
 def _lines(path: Path):

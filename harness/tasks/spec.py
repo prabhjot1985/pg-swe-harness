@@ -23,6 +23,7 @@ FEEDBACK_MAX_CHARS = 12_000
 RUNNERS: dict[str, str] = {  # runner -> instructions file (§4)
     "claude-code": "CLAUDE.md",
     "codex": "AGENTS.md",
+    "gemini": "GEMINI.md",
     "openhands": ".openhands/microagents/repo.md",
 }
 
