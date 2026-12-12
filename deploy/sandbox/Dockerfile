@@ -47,8 +47,11 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
 # Runner and verification users; caches they may write to are theirs.
 RUN useradd --uid 1001 --create-home agent \
  && useradd --uid 1002 --create-home verify \
- && mkdir -p /work && chmod 755 /work \
- && chmod -R a+rwX /usr/local/cargo /usr/local/go
+ && mkdir -p /home/agent/.gemini /work && chmod 755 /work \
+ && printf '{"security":{"auth":{"selectedType":"gemini-api-key"}}}\n' \
+      > /home/agent/.gemini/settings.json \
+ && chown -R agent:agent /home/agent/.gemini \
+ && chmod -R a+rX /usr/local/cargo /usr/local/rustup /usr/local/go
 
 # The entrypoint is standard-library-only Python: no dependencies are installed.
 COPY harness/__init__.py /opt/harness/harness/__init__.py

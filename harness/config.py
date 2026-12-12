@@ -11,7 +11,7 @@ import socket
 import uuid
 from decimal import Decimal
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -120,6 +120,10 @@ class Settings(BaseSettings):
                                      output=Decimal("10.00")),
         "gemini-2.5-flash": ModelPrice(input=Decimal("0.30"), cached_input=Decimal("0.03"),
                                        output=Decimal("2.50")),
+        "gemini-4-neon": ModelPrice(input=Decimal("3.00"), cached_input=Decimal("0.15"),
+                                    output=Decimal("15.00")),
+        "gemini-4-hydrogen": ModelPrice(input=Decimal("1.50"), cached_input=Decimal("0.075"),
+                                        output=Decimal("7.50")),
         "gemini-embedding-001": ModelPrice(embedding=Decimal("0.15")),
     })
 
@@ -215,6 +219,17 @@ class Settings(BaseSettings):
 
     # Per-pool statement timeout for workers (spec.md §7).
     worker_statement_timeout_ms: int = 15_000
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_blank_overrides(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for key in ("review_model", "summary_model", "agent_runner", "agent_model",
+                        "embedding_model"):
+                if data.get(key) == "":
+                    data = dict(data)
+                    data.pop(key, None)
+        return data
 
     @model_validator(mode="after")
     def _apply_provider_defaults(self) -> Settings:

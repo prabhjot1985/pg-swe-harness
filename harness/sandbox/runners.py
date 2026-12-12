@@ -118,7 +118,7 @@ class Gemini:
 
     def command(self, req: RunnerRequest, *, resume: bool = False) -> list[str]:
         cmd = ["gemini", "-p", req.prompt, "--output-format", "stream-json",
-               "--model", req.model, "--approval-mode", "yolo"]
+               "--model", req.model, "--approval-mode", "yolo", "--skip-trust"]
         if resume:
             cmd += ["--resume", "latest"]
         return cmd

@@ -312,7 +312,7 @@ async def test_anthropic_chat_request_and_usage():
         await AnthropicChat(_FakeAnthropic(text="not json")).complete(req)
 
 
-def test_settings_gemini_preset_and_overrides():
+def test_settings_gemini_preset_and_overrides(monkeypatch):
     s = Settings(llm_provider="gemini")
     assert s.review_model == "gemini-2.5-pro"
     assert s.summary_model == "gemini-2.5-flash"
@@ -323,14 +323,29 @@ def test_settings_gemini_preset_and_overrides():
 
     custom = Settings(
         llm_provider="gemini",
-        review_model="gemini-2.5-flash",
+        review_model="gemini-4-neon",
+        summary_model="gemini-4-hydrogen",
         agent_runner="claude-code",
+        agent_model="gemini-4-neon",
         embedding_provider="openai",
     )
-    assert custom.review_model == "gemini-2.5-flash"
-    assert custom.summary_model == "gemini-2.5-flash"
+    assert custom.review_model == "gemini-4-neon"
+    assert custom.summary_model == "gemini-4-hydrogen"
     assert custom.agent_runner == "claude-code"
+    assert custom.agent_model == "gemini-4-neon"
     assert custom.effective_embedding_provider == "openai"
+    assert "gemini-4-neon" in custom.pricing
+    assert "gemini-4-hydrogen" in custom.pricing
+
+    # Blank overrides (e.g. from unset Docker Compose `${VAR:-}`) fall back to defaults.
+    monkeypatch.setenv("HARNESS_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("HARNESS_REVIEW_MODEL", "")
+    monkeypatch.setenv("HARNESS_AGENT_MODEL", "")
+    monkeypatch.setenv("HARNESS_AGENT_RUNNER", "")
+    from_env = Settings()
+    assert from_env.review_model == "gemini-2.5-pro"
+    assert from_env.agent_model == "gemini-2.5-pro"
+    assert from_env.agent_runner == "gemini"
 
 
 async def test_gemini_chat_request_usage_and_errors():

@@ -182,7 +182,8 @@ def test_runner_parsing(tmp_path):
     g = Gemini()
     assert g.env(req)["GEMINI_API_KEY"] == "tok"
     assert g.env(req)["GOOGLE_GEMINI_BASE_URL"] == "http://gw:8090/gemini"
-    assert "--approval-mode" in g.command(req) and "--resume" not in g.command(req)
+    assert "--approval-mode" in g.command(req) and "--skip-trust" in g.command(req)
+    assert "--resume" not in g.command(req)
     assert "--resume" in g.command(req, resume=True)
     t.write_text("\n".join(json.dumps(x) for x in [
         {"type": "init", "session_id": "s1", "model": "gemini-2.5-pro"},
@@ -195,10 +196,25 @@ def test_runner_parsing(tmp_path):
                                                    {"input": 11, "output": 4})
 
 
-def test_strip_instructions_gemini_md():
+def test_strip_instructions_gemini_md(monkeypatch):
+    from types import SimpleNamespace
+
     text = f"# Notes\n\n{guardrails.MARKER_START}\nrules\n{guardrails.MARKER_END}\n"
     assert guardrails.strip_section(text) == "# Notes\n"
     assert "GEMINI.md" in guardrails.INSTRUCTION_FILES
+    assert "/usr/local/cargo/bin" in entrypoint.SAFE_PATH
+    assert "/usr/local/go/bin" in entrypoint.SAFE_PATH
+    monkeypatch.setenv("CARGO_HOME", "/usr/local/cargo")
+    monkeypatch.setenv("RUSTUP_HOME", "/usr/local/rustup")
+    monkeypatch.setenv("GOROOT", "/usr/local/go")
+    env = entrypoint.clean_env(None)
+    assert env["CARGO_HOME"] == "/usr/local/cargo"
+    assert env["RUSTUP_HOME"] == "/usr/local/rustup"
+    assert env["GOROOT"] == "/usr/local/go"
+    verify_env = entrypoint.clean_env(SimpleNamespace(pw_dir="/home/verify", pw_name="verify"))
+    assert verify_env["CARGO_HOME"] == "/home/verify/.cargo"
+    assert verify_env["RUSTUP_HOME"] == "/usr/local/rustup"
+    assert verify_env["GOROOT"] == "/usr/local/go"
 
 
 FAKE_CLAUDE = """#!/bin/sh
