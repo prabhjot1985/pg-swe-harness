@@ -11,6 +11,8 @@ Routes (base URLs the runners are given):
 
 * ``/anthropic/v1/messages`` (+ ``count_tokens``, ``models``): ``ANTHROPIC_BASE_URL``
 * ``/openai/v1/responses`` and ``/openai/v1/chat/completions``: ``OPENAI_BASE_URL``
+* ``/gemini/v1beta/models/{model}:generateContent`` (+ ``:streamGenerateContent``,
+  ``:countTokens``, ``models``): ``GOOGLE_GEMINI_BASE_URL``
 """
 
 from __future__ import annotations
@@ -61,16 +63,23 @@ def _error(status: int, provider: str, message: str) -> JSONResponse:
                 400: "invalid_request_error"}.get(status, "api_error")
         return JSONResponse({"type": "error", "error": {"type": kind, "message": message}},
                             status_code=status)
+    if provider == "gemini":
+        code = {401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED",
+                400: "INVALID_ARGUMENT"}.get(status, "INTERNAL")
+        return JSONResponse({"error": {"code": status, "message": message, "status": code}},
+                            status_code=status)
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error",
                                    "code": "harness_" + str(status)}}, status_code=status)
 
 
 def _token(request: Request) -> str:
-    key = request.headers.get("x-api-key")
+    key = request.headers.get("x-api-key") or request.headers.get("x-goog-api-key")
     if key:
         return key
     auth = request.headers.get("Authorization", "")
-    return auth.removeprefix("Bearer ") if auth.startswith("Bearer ") else ""
+    if auth.startswith("Bearer "):
+        return auth.removeprefix("Bearer ")
+    return request.query_params.get("key", "")
 
 
 def usage_anthropic(u: dict[str, Any]) -> Usage:
@@ -88,11 +97,30 @@ def usage_openai(u: dict[str, Any]) -> Usage:
                  output_tokens=out)
 
 
+def usage_gemini(u: dict[str, Any]) -> Usage:
+    inp = int(u.get("promptTokenCount") or 0)
+    cached = int(u.get("cachedContentTokenCount") or 0)
+    out = int(u.get("candidatesTokenCount") or 0) + int(u.get("thoughtsTokenCount") or 0)
+    return Usage(input_tokens=inp, cached_input_tokens=cached, output_tokens=out)
+
+
+def _usage_for(provider: str, u: dict[str, Any]) -> Usage:
+    if provider == "anthropic":
+        return usage_anthropic(u)
+    if provider == "gemini":
+        return usage_gemini(u)
+    return usage_openai(u)
+
+
 class Gateway:
     def __init__(self, settings: Settings, pool, client: httpx.AsyncClient):
         self.settings, self.pool, self.client = settings, pool, client
         self.anthropic_key = _key(settings.gateway_anthropic_key_path, "ANTHROPIC_API_KEY")
         self.openai_key = _key(settings.gateway_openai_key_path, "OPENAI_API_KEY")
+        self.gemini_key = _key(settings.gateway_gemini_key_path, "GEMINI_API_KEY")
+
+    def _priced_model(self, served: str | None, requested: str) -> str:
+        return served if served and served in self.settings.pricing else requested
 
     async def admit(self, token: str) -> Admitted | str:
         if not token:
@@ -165,7 +193,8 @@ class Gateway:
     # -- proxying ------------------------------------------------------------
 
     async def forward(self, request: Request, *, provider: str, upstream_path: str,
-                      metered: bool) -> Response:
+                      metered: bool, model_override: str | None = None,
+                      stream_override: bool | None = None) -> Response:
         run = await self.admit(_token(request))
         if isinstance(run, str):
             return _error(401 if "token" in run else 403, provider, run)
@@ -176,27 +205,40 @@ class Gateway:
                 body = json.loads(raw)
             except ValueError:
                 return _error(400, provider, "invalid JSON")
-        model = str(body.get("model") or "")
-        stream = bool(body.get("stream"))
+        model = model_override or str(body.get("model") or "")
+        stream = stream_override if stream_override is not None else bool(body.get("stream"))
         if metered:
-            cap_key = {"/v1/messages": "max_tokens", "/responses": "max_output_tokens",
-                       "/chat/completions": "max_completion_tokens"}[upstream_path]
-            requested = body.get(cap_key) or body.get("max_tokens")
-            cap = self.cap_output(run, model, requested)
-            if cap is None:
-                return _error(400, provider, f"model {model!r} is not allowed")
-            body[cap_key] = cap
-            if upstream_path == "/chat/completions":
-                body.pop("max_tokens", None)
-                if stream:
-                    body["stream_options"] = {**(body.get("stream_options") or {}),
-                                              "include_usage": True}
+            if provider == "gemini":
+                gen_cfg = body.setdefault("generationConfig", {})
+                cap = self.cap_output(run, model, gen_cfg.get("maxOutputTokens"))
+                if cap is None:
+                    return _error(400, provider, f"model {model!r} is not allowed")
+                gen_cfg["maxOutputTokens"] = cap
+            else:
+                cap_key = {"/v1/messages": "max_tokens", "/responses": "max_output_tokens",
+                           "/chat/completions": "max_completion_tokens"}[upstream_path]
+                requested = body.get(cap_key) or body.get("max_tokens")
+                cap = self.cap_output(run, model, requested)
+                if cap is None:
+                    return _error(400, provider, f"model {model!r} is not allowed")
+                body[cap_key] = cap
+                if upstream_path == "/chat/completions":
+                    body.pop("max_tokens", None)
+                    if stream:
+                        body["stream_options"] = {**(body.get("stream_options") or {}),
+                                                  "include_usage": True}
         if provider == "anthropic":
             url = self.settings.gateway_anthropic_url.rstrip("/") + upstream_path
             headers = {"x-api-key": self.anthropic_key}
+            params = dict(request.query_params)
+        elif provider == "gemini":
+            url = self.settings.gateway_gemini_url.rstrip("/") + upstream_path
+            headers = {"x-goog-api-key": self.gemini_key}
+            params = {k: v for k, v in request.query_params.items() if k != "key"}
         else:
             url = self.settings.gateway_openai_url.rstrip("/") + upstream_path
             headers = {"Authorization": f"Bearer {self.openai_key}"}
+            params = dict(request.query_params)
         for h in PASS_HEADERS:
             if h in request.headers:
                 headers[h] = request.headers[h]
@@ -206,20 +248,24 @@ class Gateway:
 
         if not stream:
             resp = await self.client.request(method, url, content=content, headers=headers,
-                                             params=dict(request.query_params))
+                                             params=params)
             if metered and resp.status_code < 400:
                 try:
                     data = resp.json()
-                    usage = data.get("usage") or {}
-                    u = usage_anthropic(usage) if provider == "anthropic" else usage_openai(
-                        usage)
-                    await self.meter(run, data.get("model") or model, u)
+                    if provider == "gemini":
+                        u = usage_gemini(data.get("usageMetadata") or {})
+                        served = self._priced_model(data.get("modelVersion"), model)
+                    else:
+                        u = _usage_for(provider, data.get("usage") or {})
+                        served = self._priced_model(data.get("model"), model)
+                    await self.meter(run, served, u)
                 except ValueError:
                     log.warning("gateway: unparsable upstream body")
             return Response(resp.content, status_code=resp.status_code,
                             media_type=resp.headers.get("content-type"))
 
-        req = self.client.build_request(method, url, content=content, headers=headers)
+        req = self.client.build_request(method, url, content=content, headers=headers,
+                                        params=params)
         resp = await self.client.send(req, stream=True)
         if resp.status_code >= 400:
             data = await resp.aread()
@@ -235,7 +281,7 @@ class Gateway:
                      model: str) -> AsyncIterator[bytes]:
         """Pass SSE bytes through while reading usage from the events. Decoded bytes,
         because Content-Encoding is not forwarded."""
-        usage: dict[str, int] = {}
+        usage: dict[str, Any] = {}
         buffer = b""
         try:
             async for chunk in resp.aiter_bytes():
@@ -254,8 +300,9 @@ class Gateway:
         finally:
             await resp.aclose()
             if usage:
-                u = usage_anthropic(usage) if provider == "anthropic" else usage_openai(usage)
-                await self.meter(run, usage.pop("_model", None) or model, u)
+                served = self._priced_model(usage.pop("_model", None), model)
+                u = _usage_for(provider, usage)
+                await self.meter(run, served, u)
 
 
 def _collect_usage(provider: str, event: dict, usage: dict) -> None:
@@ -267,6 +314,12 @@ def _collect_usage(provider: str, event: dict, usage: dict) -> None:
         elif event.get("type") == "message_delta":
             usage.update({k: v for k, v in (event.get("usage") or {}).items() if v is not None})
         return
+    if provider == "gemini":
+        if event.get("usageMetadata"):
+            usage.update(event["usageMetadata"])
+        if event.get("modelVersion"):
+            usage["_model"] = event["modelVersion"]
+        return
     if event.get("type") == "response.completed":  # Responses API
         response = event.get("response") or {}
         usage.update(response.get("usage") or {})
@@ -274,6 +327,18 @@ def _collect_usage(provider: str, event: dict, usage: dict) -> None:
     elif event.get("usage"):  # Chat Completions with include_usage
         usage.update(event["usage"])
         usage["_model"] = event.get("model")
+
+
+_GEMINI_ACTIONS = frozenset({"generateContent", "streamGenerateContent", "countTokens"})
+
+
+def _parse_gemini_action(model_action: str) -> tuple[str, str] | None:
+    if ":" not in model_action:
+        return None
+    model, action = model_action.split(":", 1)
+    if not model or "/" in model or ".." in model or action not in _GEMINI_ACTIONS:
+        return None
+    return model, action
 
 
 def create_gateway(settings: Settings | None = None, *, pool=None,
@@ -324,5 +389,29 @@ def create_gateway(settings: Settings | None = None, *, pool=None,
     async def chat(request: Request) -> Response:
         return await gw.forward(request, provider="openai", upstream_path="/chat/completions",
                                 metered=True)
+
+    @app.post("/gemini/v1beta/models/{model_action:path}")
+    async def gemini_action(request: Request, model_action: str) -> Response:
+        parsed = _parse_gemini_action(model_action)
+        if parsed is None:
+            return _error(400, "gemini", "unsupported Gemini endpoint")
+        model, action = parsed
+        return await gw.forward(
+            request, provider="gemini", upstream_path=f"/v1beta/models/{model}:{action}",
+            metered=(action != "countTokens"), model_override=model,
+            stream_override=(action == "streamGenerateContent"),
+        )
+
+    @app.get("/gemini/v1beta/models")
+    async def gemini_models(request: Request) -> Response:
+        return await gw.forward(request, provider="gemini", upstream_path="/v1beta/models",
+                                metered=False)
+
+    @app.get("/gemini/v1beta/models/{model_name}")
+    async def gemini_model(request: Request, model_name: str) -> Response:
+        if not model_name or "/" in model_name or ".." in model_name:
+            return _error(400, "gemini", "invalid model name")
+        return await gw.forward(request, provider="gemini",
+                                upstream_path=f"/v1beta/models/{model_name}", metered=False)
 
     return app

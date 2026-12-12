@@ -40,7 +40,7 @@ env: ## Create .env and secrets/ placeholders from the template (never overwrite
 	@[ -f $(ENV_FILE) ] && echo "$(ENV_FILE) exists" || { cp $(COMPOSE_DIR)/env.example $(ENV_FILE); echo "created $(ENV_FILE): edit it"; }
 	@mkdir -p $(SECRETS)
 	@[ -f $(SECRETS)/github-app.pem ] || { touch $(SECRETS)/github-app.pem; echo "created empty $(SECRETS)/github-app.pem: paste the GitHub App private key"; }
-	@[ -f $(SECRETS)/embedding-api-key ] || { touch $(SECRETS)/embedding-api-key; echo "created empty $(SECRETS)/embedding-api-key: paste an OpenAI-compatible embeddings key"; }
+	@[ -f $(SECRETS)/embedding-api-key ] || { touch $(SECRETS)/embedding-api-key; echo "created empty $(SECRETS)/embedding-api-key: paste an OpenAI-compatible embeddings key (optional if HARNESS_LLM_PROVIDER=gemini)"; }
 
 install: ## Create .venv and install the package with dev extras
 	@[ -x $(PY) ] || python3.12 -m venv $(VENV) || python3 -m venv $(VENV)

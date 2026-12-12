@@ -19,6 +19,7 @@ FROM ${RUST_IMAGE} AS rust
 FROM ${PYTHON_IMAGE}
 ARG CLAUDE_CODE_VERSION=latest
 ARG CODEX_VERSION=latest
+ARG GEMINI_CLI_VERSION=latest
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     GOROOT=/usr/local/go RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
@@ -39,6 +40,7 @@ COPY --from=rust /usr/local/cargo /usr/local/cargo
 
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
                    "@openai/codex@${CODEX_VERSION}" \
+                   "@google/gemini-cli@${GEMINI_CLI_VERSION}" \
  && npm cache clean --force \
  && pip install --no-cache-dir pytest
 

@@ -147,7 +147,9 @@ Edit `deploy/docker-compose/.env`:
 |---|---|---|
 | `HARNESS_WEBHOOK_SECRET` | yes | Secret the GitHub App signs webhooks with (any random string locally: `openssl rand -hex 32`) |
 | `HARNESS_ADMIN_TOKEN` | yes | Bearer token for `/admin/*` (any random string locally) |
-| `ANTHROPIC_API_KEY` | for reviews/tasks | Model key. Only the worker and gateway receive it |
+| `HARNESS_LLM_PROVIDER` | no (`anthropic`) | `anthropic` or `gemini` (switches default review, summary, embedding, and task models/runner) |
+| `ANTHROPIC_API_KEY` | for Anthropic | Anthropic model key. Only the worker and gateway receive it |
+| `GEMINI_API_KEY` | for Gemini | Google Gemini API key (also powers 1536-dim embeddings and the `gemini` runner). Only the worker and gateway receive it |
 | `HARNESS_GITHUB_APP_ID` | for real PRs | Numeric id of your GitHub App (register it from [`deploy/github-app-manifest.json`](./deploy/github-app-manifest.json)) |
 | `HARNESS_GITHUB_APP_SLUG` | for real PRs | App slug; events from `<slug>[bot]` are ignored |
 | `HARNESS_REVIEW_MODE` | no (`shadow`) | `shadow` records reviews without posting; `live` posts them |
@@ -159,7 +161,7 @@ And the two secret files (leave them empty to boot the stack without GitHub/embe
 | File | What it is |
 |---|---|
 | `deploy/docker-compose/secrets/github-app.pem` | GitHub App private key |
-| `deploy/docker-compose/secrets/embedding-api-key` | Key for an OpenAI-compatible `/v1/embeddings` endpoint (Code/Wiki agents) |
+| `deploy/docker-compose/secrets/embedding-api-key` | Key for an OpenAI-compatible `/v1/embeddings` endpoint (not needed when `HARNESS_LLM_PROVIDER=gemini`) |
 
 Every other setting in [`harness/config.py`](./harness/config.py) can be overridden with `HARNESS_<NAME>` (e.g. `HARNESS_REVIEW_MODEL`, `HARNESS_WORKER_CONCURRENCY`, `HARNESS_TASK_MAX_USD_PER_RUN`); nested values use `__`.
 
@@ -175,7 +177,32 @@ make down            # stop (make clean also drops the database volume)
 
 Webhooks go to `POST http://localhost:8080/webhooks/github`; forward a GitHub App's deliveries with `smee.io` or `gh webhook forward`. Check the App's grant with `make doctor`. Shadow-week labelling, going live and enabling tasks per repo are described in [`deploy/docker-compose/README.md`](./deploy/docker-compose/README.md).
 
-### 3. Iterate natively (optional)
+### 3. Onboard a repository or project (without a UI)
+
+Until the Tenant Portal UI is built, GitHub is the developer interface and the Operator API (`curl` / `make`) handles setup:
+
+1. **Create and install the GitHub App:**
+   - In GitHub (**Settings → Developer settings → GitHub Apps → New GitHub App**), leave **Callback URL** blank, keep **Workflows** at *No access*, and copy the permissions and subscribed events from [`deploy/github-app-manifest.json`](./deploy/github-app-manifest.json).
+   - Set **Webhook URL** to a forwarder pointing at `http://localhost:8080/webhooks/github` — e.g. a [`smee.io`](https://smee.io) channel (`npx smee-client --url https://smee.io/<channel> --target http://localhost:8080/webhooks/github`) or `cloudflared` / `ngrok` (`https://<tunnel>/webhooks/github`) — and set **Webhook secret** to match `HARNESS_WEBHOOK_SECRET` in `deploy/docker-compose/.env`.
+   - Generate a private key, save it to `deploy/docker-compose/secrets/github-app.pem`, install the App on your target repo/org, and verify with `make doctor`.
+2. **Confirm installation & enable the repo:**
+   - Installing the App triggers an `installation.created` webhook and queues `repo_backfill`. Run `make status` to get your `installation_id` and see the synced repositories.
+   - Set `HARNESS_TASK_ENABLED=true` in `deploy/docker-compose/.env` (if not already set) and enable your repository via the Operator API:
+     ```sh
+     H="Authorization: Bearer $HARNESS_ADMIN_TOKEN"
+     curl -X PUT -H "$H" -H 'Content-Type: application/json' \
+       -d '{"review": {"mode": "live"}, "task": {"enabled_repos": ["owner/repo"], "max_usd_per_run": 3}}' \
+       http://localhost:8080/admin/installations/<installation_id>/settings
+     ```
+   - *(Optional, inside the target repo)*: add `.agentharness/config.yml` (`test_commands`, `lint_commands`, `sandbox_size`) and `.agentharness/setup.sh`; otherwise the sandbox auto-detects `pytest`, `npm test`, `go test`, `cargo test`, and `mvn test`.
+3. **Assign tasks:**
+   - **GitHub Issue:** add the `agent:ready` label, or comment `/agent` (or `/agent <instructions>`).
+   - **GitHub Projects v2:** move an issue item into a `Status` column named **`Agent Ready`** (the harness moves it to `In Progress` and `In Review` automatically).
+4. **Watch & control running tasks:**
+   - **In GitHub:** the issue label swaps to `agent:working`, the bot posts start/iteration/PR comments with test results and cost, and you can comment `/agent stop` or `/agent fix <details>`.
+   - **Locally / Operator API:** check runs and logs with `make logs S=worker`, `docker logs -f harness-run-<run_id>`, `GET /admin/tasks?installation_id=<id>&status=running`, `GET /admin/tasks/<task_id>?installation_id=<id>`, or `POST /admin/tasks/<task_id>/cancel?installation_id=<id>`.
+
+### 4. Iterate natively (optional)
 
 ```sh
 make install         # .venv with dev extras
@@ -186,7 +213,7 @@ make worker          # in another: runs all agents
 
 Native targets read the same `.env` and secret files and connect to `localhost:5432`.
 
-### 4. Tests, lint, evals
+### 5. Tests, lint, evals
 
 ```sh
 make check            # ruff + full pytest against a disposable Postgres on :5433 (what CI runs)

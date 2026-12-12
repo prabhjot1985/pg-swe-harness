@@ -18,8 +18,10 @@ docker compose -f deploy/docker-compose/docker-compose.yml up --build
 
 ## Review path (M1)
 
-The worker needs the GitHub App key (`secrets/github-app.pem`), an embeddings key
-(`secrets/embedding-api-key`, OpenAI-compatible `/v1/embeddings`) and `ANTHROPIC_API_KEY`.
+The worker needs the GitHub App key (`secrets/github-app.pem`) and a model provider key:
+set `HARNESS_LLM_PROVIDER=anthropic` with `ANTHROPIC_API_KEY` + `secrets/embedding-api-key`,
+**or** `HARNESS_LLM_PROVIDER=gemini` with `GEMINI_API_KEY` (covers chat, embeddings, and the
+`gemini` runner with one key).
 The App needs `metadata: read`, `contents: read`, `pull_requests: write` and `checks: write`
 (for the `harness/review` check run), and must subscribe to `pull_request`,
 `pull_request_review_comment`, `pull_request_review_thread` and `repository`.
@@ -96,7 +98,7 @@ start further iterations, up to `max_iterations`.
      http://localhost:8080/admin/installations/<id>/settings
    ```
 
-   `{"agent": {"runner": "codex", "model": "..."}}` switches the runner. Per-tenant
+   `{"agent": {"runner": "codex", "model": "..."}}` or `{"agent": {"runner": "gemini", "model": "gemini-2.5-pro"}}` switches the runner. Per-tenant
    values can only tighten the deployment's `HARNESS_TASK_*` caps.
 
 Sandboxes sit on the internal `harness-sandbox` network. They reach the API (callbacks),

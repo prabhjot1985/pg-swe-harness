@@ -23,7 +23,7 @@ from harness.gateway import egress
 from harness.gateway.app import create_gateway
 from harness.jobs.queue import merge_task_start
 from harness.sandbox import entrypoint
-from harness.sandbox.runners import ClaudeCode, Codex
+from harness.sandbox.runners import ClaudeCode, Codex, Gemini
 from harness.tasks import guardrails
 from harness.tasks.intake import branch_name, parse_command
 from harness.tasks.orchestrator import parse_config, push_succeeded
@@ -174,9 +174,31 @@ def test_runner_parsing(tmp_path):
     r = Codex().parse_result(t, 0)
     assert (r.exit_reason, r.summary, r.usage) == ("completed", "done",
                                                    {"input": 7, "output": 2})
-    req = type("R", (), {"gateway_url": "http://gw:8090", "run_token": "tok"})()
+    req = type("R", (), {"gateway_url": "http://gw:8090", "run_token": "tok",
+                         "prompt": "fix", "model": "gemini-2.5-pro", "max_turns": 10,
+                         "remaining_s": 60})()
     assert ClaudeCode().env(req)["ANTHROPIC_BASE_URL"] == "http://gw:8090/anthropic"
     assert Codex().env(req)["OPENAI_BASE_URL"] == "http://gw:8090/openai/v1"
+    g = Gemini()
+    assert g.env(req)["GEMINI_API_KEY"] == "tok"
+    assert g.env(req)["GOOGLE_GEMINI_BASE_URL"] == "http://gw:8090/gemini"
+    assert "--approval-mode" in g.command(req) and "--resume" not in g.command(req)
+    assert "--resume" in g.command(req, resume=True)
+    t.write_text("\n".join(json.dumps(x) for x in [
+        {"type": "init", "session_id": "s1", "model": "gemini-2.5-pro"},
+        {"type": "message", "role": "assistant", "content": "Fixed "},
+        {"type": "message", "role": "assistant", "content": "bug."},
+        {"type": "result", "status": "success",
+         "stats": {"input_tokens": 11, "output_tokens": 4}}]))
+    r = g.parse_result(t, 0)
+    assert (r.exit_reason, r.summary, r.usage) == ("completed", "Fixed bug.",
+                                                   {"input": 11, "output": 4})
+
+
+def test_strip_instructions_gemini_md():
+    text = f"# Notes\n\n{guardrails.MARKER_START}\nrules\n{guardrails.MARKER_END}\n"
+    assert guardrails.strip_section(text) == "# Notes\n"
+    assert "GEMINI.md" in guardrails.INSTRUCTION_FILES
 
 
 FAKE_CLAUDE = """#!/bin/sh
@@ -458,6 +480,82 @@ async def test_gateway_openai(settings, pool, conn, path):
     assert "max_tokens" not in body or path.endswith("responses")
     usage = (await (await conn.execute("SELECT token_usage FROM task_runs")).fetchall())[0]
     assert usage["token_usage"]["cached_input"] == 4
+
+
+async def test_gateway_gemini(settings, pool, conn):
+    from harness.config import ModelPrice
+
+    settings.gateway_gemini_key_path = None
+    settings.pricing["gemini-2.5-pro"] = ModelPrice(
+        input=Decimal("1.25"), cached_input=Decimal("0.125"), output=Decimal("10.00"))
+    os.environ["GEMINI_API_KEY"] = "real-gemini"
+    run_id = await _make_run(conn, "tok-gem", budget="0.0005")
+    seen = []
+
+    def upstream(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content) if req.content else {}
+        seen.append((req.url.path, dict(req.url.params), req.headers.get("x-goog-api-key"), body))
+        if req.url.path.endswith(":streamGenerateContent"):
+            chunks = [
+                {"candidates": [{"content": {"parts": [{"text": "hi"}]}}],
+                 "usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 80,
+                                   "candidatesTokenCount": 5}},
+                {"modelVersion": "gemini-2.5-pro-001",
+                 "usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 80,
+                                   "candidatesTokenCount": 10, "thoughtsTokenCount": 2}},
+            ]
+            sse = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks)
+            return httpx.Response(200, content=sse.encode(),
+                                  headers={"content-type": "text/event-stream"})
+        if req.url.path.endswith(":countTokens"):
+            return httpx.Response(200, json={"totalTokens": 12})
+        return httpx.Response(200, json={
+            "modelVersion": "gemini-2.5-pro-001",
+            "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+            "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 4},
+        })
+
+    app = create_gateway(settings, pool=pool,
+                         client=httpx.AsyncClient(transport=httpx.MockTransport(upstream)))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://gw") as c:
+        r = await c.post("/gemini/v1beta/models/gemini-2.5-pro:generateContent",
+                         headers={"x-goog-api-key": "bad"}, json={})
+        assert r.status_code == 401
+        r = await c.post("/gemini/v1beta/models/gemini-2.5-pro:evilAction",
+                         headers={"x-goog-api-key": "tok-gem"}, json={})
+        assert r.status_code == 400
+        # Non-streaming via ?key= run token (must be stripped before upstream).
+        r = await c.post("/gemini/v1beta/models/gemini-2.5-pro:generateContent?key=tok-gem",
+                         json={"contents": [], "generationConfig": {"maxOutputTokens": 999_999}})
+        assert r.status_code == 200
+        path, params, api_key, body = seen[-1]
+        assert path == "/v1beta/models/gemini-2.5-pro:generateContent"
+        assert "key" not in params and api_key == "real-gemini"
+        assert body["generationConfig"]["maxOutputTokens"] == 50  # $0.0005 / $10 * 1e6
+        # Streaming preserves alt=sse and meters SSE usageMetadata.
+        r = await c.post("/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+                         headers={"x-goog-api-key": "tok-gem"}, json={"contents": []})
+        assert r.status_code == 200 and seen[-1][1].get("alt") == "sse"
+        # countTokens is unmetered.
+        r = await c.post("/gemini/v1beta/models/gemini-2.5-pro:countTokens",
+                         headers={"x-goog-api-key": "tok-gem"}, json={"contents": []})
+        assert r.status_code == 200
+
+    row = (await (await conn.execute(
+        "SELECT r.cost_usd, r.token_usage, t.spend_usd FROM task_runs r"
+        " JOIN tasks t ON t.id = r.task_id WHERE r.id = %s", (run_id,))).fetchall())[0]
+    assert row["token_usage"] == {"input": 120, "cached_input": 80, "output": 16, "calls": 2}
+    # 20*1.25 + 4*10 = $0.000065; (20*1.25 + 80*0.125 + 12*10) = $0.000155; total $0.000220
+    assert row["cost_usd"] == row["spend_usd"] == Decimal("0.000220")
+
+    await conn.execute("UPDATE task_runs SET cost_usd = budget_usd WHERE id = %s", (run_id,))
+    await conn.commit()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://gw") as c:
+        r = await c.post("/gemini/v1beta/models/gemini-2.5-pro:generateContent",
+                         headers={"x-goog-api-key": "tok-gem"}, json={"contents": []})
+    assert r.status_code == 403 and "budget" in r.text
 
 
 def test_synthetic_fixture_and_case_files():
