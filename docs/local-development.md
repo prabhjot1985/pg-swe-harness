@@ -50,7 +50,7 @@ Place your GitHub App private key at `deploy/docker-compose/secrets/github-app.p
 
 ```sh
 make sandbox-image   # builds pg-swe-harness/sandbox:dev (Python, Node, Go, Rust, Java + claude/codex/gemini CLIs)
-make up              # starts postgres, runs migrations, starts api (:8080), worker, gateway (:8090), egress-proxy (:3128)
+make up              # starts postgres, migrations, api (:8080), portal (:3000), worker, gateway (:8090), egress-proxy (:3128)
 make status          # checks GET /admin/status using HARNESS_ADMIN_TOKEN
 make logs S=worker   # follow logs for one service (omit S for all)
 ```
@@ -58,10 +58,19 @@ make logs S=worker   # follow logs for one service (omit S for all)
 | Service | Address | Role |
 |---|---|---|
 | `postgres` (`pgvector:pg17`) | `127.0.0.1:5432` | Relational state, HNSW vectors, `jobs` queue |
-| `api` | `127.0.0.1:8080` | Webhooks, `/admin/*`, `/task-runs/*`, `/healthz`, `/readyz` |
+| `api` | `127.0.0.1:8080` | Webhooks, `/admin/*`, `/auth/*`, `/api/portal/*`, `/task-runs/*`, `/healthz`, `/readyz` |
+| `portal` | `127.0.0.1:3000` | Tenant Portal web UI (nginx + React SPA, proxies `/api/*` and `/auth/*` to `api`) |
 | `worker` | internal | Claims jobs; runs Code, Wiki, Review, and Task Orchestrator |
 | `gateway` | `harness-sandbox:8090` | Proxies sandbox LLM calls with key injection and spend metering |
 | `egress-proxy` | `harness-sandbox:3128` | Allowlisted outbound HTTP/`CONNECT` proxy for sandboxes |
+
+## Tenant Portal (`http://localhost:3000`)
+
+`make up` automatically builds and starts the `portal` service on `http://localhost:3000`.
+
+- **Local Operator Token login (default):** open `http://localhost:3000` and sign in with `HARNESS_ADMIN_TOKEN` from `deploy/docker-compose/.env`.
+- **GitHub OAuth login (optional):** create a GitHub OAuth App (or enable OAuth on the GitHub App) with callback URL `http://localhost:3000/auth/github/callback` and Setup/Post-install URL `http://localhost:3000/auth/github/install-callback`, then set `HARNESS_GITHUB_OAUTH_CLIENT_ID` and `HARNESS_GITHUB_OAUTH_CLIENT_SECRET` in `.env`.
+- **Native UI dev:** run `make api` and `make portal` to hot-reload Vite on `:3000` against the local API on `:8080`.
 
 ## Onboarding without a UI
 
@@ -90,7 +99,7 @@ Two distinct roles exist: the **operator** sets up the GitHub App and harness on
 | `make status` | Query `GET /admin/status` |
 | `make doctor` | Verify GitHub App and installation permissions/events (`harness doctor github`) |
 | `make install` | Create `.venv` and install `.[dev]` |
-| `make db`, `make migrate`, `make api`, `make worker`, `make gateway`, `make egress-proxy` | Run Postgres in Docker and Python processes natively |
+| `make db`, `make migrate`, `make api`, `make worker`, `make gateway`, `make egress-proxy`, `make portal` | Run Postgres in Docker and Python/Portal processes natively |
 | `make check` / `make test` / `make test-unit` | Ruff lint + full Postgres tests (`:5433`) / unit tests only |
 | `make eval-guardrails` / `make eval-review` / `make eval-tasks` | Run deterministic guardrail suite / model-backed review & task evals |
 

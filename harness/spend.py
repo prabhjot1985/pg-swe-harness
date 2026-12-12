@@ -47,6 +47,7 @@ class Usage:
     cached_input_tokens: int = 0  # subset of input_tokens served from the prompt cache
     output_tokens: int = 0
     embedding_tokens: int = 0
+    thinking_tokens: int = 0
 
     def cost(self, price: ModelPrice) -> Decimal:
         uncached = max(self.input_tokens - self.cached_input_tokens, 0)

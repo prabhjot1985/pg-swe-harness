@@ -44,7 +44,7 @@ SAFE_PATH = (
 PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy",
               "no_proxy")
 TOOLCHAIN_VARS = ("GOROOT", "RUSTUP_HOME", "CARGO_HOME")
-HEARTBEAT_S = 60
+HEARTBEAT_S = max(5, int(os.environ.get("HARNESS_HEARTBEAT_S", "15")))
 REPORT_RESERVE_S = 60      # time kept back to verify and report before the deadline
 TAIL_CHARS = 4000
 WELL_KNOWN_TESTS = [       # (marker file, command), first match wins (§7.1)
@@ -343,27 +343,118 @@ def commit_leftovers(spec: dict, repo: Path, agent) -> None:
 # Main
 # ---------------------------------------------------------------------------
 
+def _read_tail_bytes(path: Path | None, max_bytes: int = 16384) -> str:
+    if path is None or not path.is_file():
+        return ""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _summarize_transcript_line(raw: str) -> str | None:
+    raw = raw.strip()
+    if not raw.startswith("{"):
+        return None
+    try:
+        ev = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(ev, dict):
+        return None
+    kind = ev.get("type")
+    if kind == "tool_use":
+        name = ev.get("tool_name") or ev.get("name") or "tool"
+        return f"Tool: {name}"[:200]
+    if kind == "message" and ev.get("role") == "assistant":
+        content = ev.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip().splitlines()[-1][:200]
+    if kind == "assistant":
+        msg = ev.get("message") or {}
+        for block in msg.get("content") or []:
+            if isinstance(block, dict):
+                if block.get("type") == "tool_use":
+                    return f"Tool: {block.get('name', 'tool')}"[:200]
+                if block.get("type") == "text" and block.get("text"):
+                    return str(block["text"]).strip().splitlines()[-1][:200]
+    if kind in ("item.completed", "item.started"):
+        item = ev.get("item") or {}
+        if item.get("text"):
+            return str(item["text"]).strip().splitlines()[-1][:200]
+        if item.get("type"):
+            return f"Step: {item['type']}"[:200]
+    return None
+
+
+def _collect_live_progress(progress: dict[str, Any], lock: threading.Lock,
+                           redact) -> dict[str, Any]:
+    with lock:
+        phase = str(progress.get("phase") or "running")
+        message = str(progress.get("message") or "")
+        transcript: Path | None = progress.get("transcript")
+        errlog: Path | None = progress.get("errlog")
+    tail_parts: list[str] = []
+    t_text = _read_tail_bytes(transcript)
+    if t_text:
+        steps = []
+        for line in t_text.splitlines()[-25:]:
+            summary = _summarize_transcript_line(line)
+            if summary:
+                steps.append(summary)
+        if steps:
+            message = steps[-1]
+            tail_parts.append("\n".join(steps[-15:]))
+    e_text = _read_tail_bytes(errlog)
+    if e_text:
+        tail_parts.append(e_text)
+    combined_tail = redact(_tail("\n---\n".join(tail_parts), 8000)) if tail_parts else ""
+    body: dict[str, Any] = {"phase": phase[:40], "message": redact(message)[:500]}
+    if combined_tail:
+        body["log_tail"] = combined_tail
+    return body
+
+
+def _send_heartbeat(cb, progress: dict[str, Any], lock: threading.Lock,
+                    cancelled: threading.Event, proc_holder: dict, redact) -> bool:
+    try:
+        payload = _collect_live_progress(progress, lock, redact)
+        cb.post("heartbeat", payload, retry=False)
+        return True
+    except Cancelled:
+        cancelled.set()
+        proc = proc_holder.get("proc")
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        return False
+    except Exception:
+        return True
+
+
 def _heartbeat(cb, stop: threading.Event, cancelled: threading.Event,
-               proc_holder: dict) -> None:
+               proc_holder: dict, progress: dict[str, Any], lock: threading.Lock,
+               redact) -> None:
     while not stop.wait(HEARTBEAT_S):
-        try:
-            cb.post("heartbeat", retry=False)
-        except Cancelled:
-            cancelled.set()
-            proc = proc_holder.get("proc")
-            if proc is not None and proc.poll() is None:
-                proc.kill()
+        if not _send_heartbeat(cb, progress, lock, cancelled, proc_holder, redact):
             return
-        except Exception:
-            continue
 
 
 def run_runner(spec: dict, repo: Path, runner, prompt: str, remaining: float, agent, *,
-               resume: bool, proc_holder: dict, gateway: str, token: str, n: int):
+               resume: bool, proc_holder: dict, gateway: str, token: str, n: int,
+               progress: dict[str, Any] | None = None,
+               progress_lock: threading.Lock | None = None):
     req = RunnerRequest(prompt=prompt, model=spec["model"], max_turns=spec["max_turns"],
                         remaining_s=remaining, gateway_url=gateway, run_token=token)
     transcript = WORK / f"transcript-{n}.jsonl"
     errlog = WORK / f"runner-{n}.log"
+    if progress is not None and progress_lock is not None:
+        with progress_lock:
+            progress["transcript"] = transcript
+            progress["errlog"] = errlog
     env = clean_env(agent, runner.env(req))
     kwargs: dict[str, Any] = {}
     if agent is not None:
@@ -417,9 +508,24 @@ def main(argv: list[str] | None = None) -> int:
     result: dict[str, Any] = {"exit_reason": "error", "summary_md": "", "commits": 0}
 
     stop, cancelled, holder = threading.Event(), threading.Event(), {}
-    beat = threading.Thread(target=_heartbeat, args=(cb, stop, cancelled, holder), daemon=True)
+    progress_lock = threading.Lock()
+    progress: dict[str, Any] = {"phase": "starting", "message": "Initializing sandbox",
+                                "transcript": None, "errlog": None}
+
+    def set_phase(phase: str, message: str) -> None:
+        with progress_lock:
+            progress["phase"] = phase
+            progress["message"] = message
+        _send_heartbeat(cb, progress, progress_lock, cancelled, holder, redact)
+
+    beat = threading.Thread(
+        target=_heartbeat,
+        args=(cb, stop, cancelled, holder, progress, progress_lock, redact),
+        daemon=True,
+    )
     beat.start()
     try:
+        set_phase("cloning", f"Cloning {spec['branch']} from {spec['start_sha'][:10]}")
         git_token = os.environ.get("HARNESS_GIT_TOKEN") or cb.post("git-token").get("token", "")
         secrets.append(git_token)
         clone(spec, repo, git_token)
@@ -428,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         write_instructions(spec, repo)
         chown_tree(repo, agent)
 
+        set_phase("setup", "Running repository setup")
         ok, setup_log = setup(spec, repo, agent)
         if not ok:
             result.update(exit_reason="setup_failed", log_excerpt=redact(setup_log))
@@ -438,16 +545,19 @@ def main(argv: list[str] | None = None) -> int:
         retries_used = 0
         n, resume = 0, False
         while True:
+            set_phase("running", f"Running {spec['runner']} ({spec['model']}, attempt {n + 1})")
             remaining = deadline - time.time()
             res, errtail = run_runner(spec, repo, runner, prompt, remaining * 0.85, agent,
                                       resume=resume, proc_holder=holder, gateway=gateway,
-                                      token=token, n=n)
+                                      token=token, n=n, progress=progress,
+                                      progress_lock=progress_lock)
             if cancelled.is_set():
                 log("run cancelled")
                 return 0
             result.update(exit_reason=res.exit_reason, runner_reported_usage=res.usage,
                           log_excerpt=redact(errtail))
             commit_leftovers(spec, repo, agent)
+            set_phase("verifying", "Running verification tests and lint")
             remaining = deadline - time.time()
             verification = verify(spec, repo, remaining)
             verification["in_run_retries_used"] = retries_used
@@ -474,6 +584,7 @@ def main(argv: list[str] | None = None) -> int:
                       + verification.get("log_tail", "").replace("</untrusted_test_output",
                                                                  "&lt;/untrusted_test_output")
                       + "\n</untrusted_test_output>")
+        set_phase("reporting", "Bundling commits and reporting results")
         return _report(cb, spec, repo, result, started_at, redact, bundle_patch=True)
     except Cancelled as exc:
         log(f"run cancelled: {exc}")

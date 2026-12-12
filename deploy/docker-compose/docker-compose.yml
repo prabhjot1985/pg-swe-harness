@@ -34,6 +34,11 @@ x-harness-env: &harness-env
   HARNESS_SANDBOX_CALLBACK_URL: http://api:8080
   HARNESS_SANDBOX_GATEWAY_URL: http://gateway:8090
   HARNESS_SANDBOX_PROXY_URL: http://egress-proxy:3128
+  HARNESS_PORTAL_URL: ${HARNESS_PORTAL_URL:-http://localhost:3000}
+  HARNESS_GITHUB_OAUTH_CLIENT_ID: ${HARNESS_GITHUB_OAUTH_CLIENT_ID:-}
+  HARNESS_GITHUB_OAUTH_CLIENT_SECRET: ${HARNESS_GITHUB_OAUTH_CLIENT_SECRET:-}
+  HARNESS_SESSION_SECRET: ${HARNESS_SESSION_SECRET:-}
+  HARNESS_SECRETS_KEY: ${HARNESS_SECRETS_KEY:-}
 
 services:
   postgres:
@@ -122,6 +127,19 @@ services:
       context: ../..
       dockerfile: deploy/sandbox/Dockerfile
     image: pg-swe-harness/sandbox:dev
+
+  portal:
+    build: ../../portal
+    ports:
+      - "127.0.0.1:${HARNESS_PORTAL_PORT:-3000}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
 volumes:
   pgdata:

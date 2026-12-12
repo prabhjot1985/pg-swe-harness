@@ -51,24 +51,73 @@ def _require_active(run: dict) -> None:
         raise HTTPException(409, f"run is {run['status']}")
 
 
+async def _append_event(conn, *, installation_id: int, task_id: int, run_id: int,
+                        kind: str, phase: str | None, message: str,
+                        meta: dict | None = None) -> None:
+    await conn.execute(
+        "INSERT INTO task_run_events (installation_id, task_id, run_id, kind, phase,"
+        " message, meta) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (installation_id, task_id, run_id, kind, phase[:40] if phase else None,
+         message[:500], Jsonb(meta or {})),
+    )
+
+
 @router.post("/{run_id}/started")
 async def started(request: Request, run_id: int) -> dict:
     async with request.app.state.pool.connection() as conn, conn.transaction():
         run = await _auth(conn, request, run_id)
         _require_active(run)
         if run["status"] == "starting":
-            await conn.execute("UPDATE task_runs SET status = 'running', started_at = now(),"
-                               " last_heartbeat_at = now() WHERE id = %s", (run_id,))
+            await conn.execute(
+                "UPDATE task_runs SET status = 'running', current_phase = 'running',"
+                " started_at = now(), last_heartbeat_at = now() WHERE id = %s", (run_id,))
+            await _append_event(
+                conn, installation_id=run["installation_id"], task_id=run["task_id"],
+                run_id=run_id, kind="status", phase="running", message="Sandbox started",
+            )
     return run["run_spec"]
 
 
 @router.post("/{run_id}/heartbeat")
 async def heartbeat(request: Request, run_id: int) -> dict:
+    raw = await request.body()
+    phase: str | None = None
+    message: str | None = None
+    log_tail: str | None = None
+    if raw:
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            if isinstance(body.get("phase"), str) and body["phase"].strip():
+                phase = body["phase"].strip()[:40]
+            if isinstance(body.get("message"), str) and body["message"].strip():
+                message = body["message"].strip()[:500]
+            if isinstance(body.get("log_tail"), str) and body["log_tail"]:
+                log_tail = body["log_tail"][-8000:]
     async with request.app.state.pool.connection() as conn, conn.transaction():
         run = await _auth(conn, request, run_id)
         _require_active(run)
-        await conn.execute("UPDATE task_runs SET last_heartbeat_at = now() WHERE id = %s",
-                           (run_id,))
+        await conn.execute(
+            "UPDATE task_runs SET last_heartbeat_at = now(),"
+            " current_phase = COALESCE(%s, current_phase),"
+            " last_log_tail = COALESCE(%s, last_log_tail) WHERE id = %s",
+            (phase, log_tail, run_id),
+        )
+        if phase is not None or message is not None:
+            cur = await conn.execute(
+                "SELECT phase, message FROM task_run_events"
+                " WHERE run_id = %s ORDER BY id DESC LIMIT 1",
+                (run_id,),
+            )
+            last = await cur.fetchone()
+            msg_text = message or f"Phase: {phase}"
+            if last is None or last["phase"] != phase or last["message"] != msg_text:
+                await _append_event(
+                    conn, installation_id=run["installation_id"], task_id=run["task_id"],
+                    run_id=run_id, kind="step", phase=phase, message=msg_text,
+                )
     return {"status": run["status"]}
 
 
@@ -116,12 +165,21 @@ async def complete(request: Request, run_id: int) -> dict:
         stored = result.model_dump(mode="json", exclude={"log_excerpt"})
         await conn.execute(
             """
-            UPDATE task_runs SET status = 'reporting', patch = %s, result = %s,
-                   verification = %s, log_excerpt = %s, runner_version = %s
+            UPDATE task_runs SET status = 'reporting', current_phase = 'reporting',
+                   patch = %s, result = %s, verification = %s, log_excerpt = %s,
+                   runner_version = %s
             WHERE id = %s
             """,
             (patch, Jsonb(stored), Jsonb({"sandbox": stored["verification"]}),
              result.log_excerpt, result.runner_version or "unknown", run_id))
+        await _append_event(
+            conn, installation_id=run["installation_id"], task_id=run["task_id"],
+            run_id=run_id, kind="status", phase="reporting",
+            message=f"Run reported ({result.exit_reason}, commits={result.commits}, "
+                    f"tests={result.verification.tests})",
+            meta={"exit_reason": result.exit_reason, "commits": result.commits,
+                  "tests": result.verification.tests, "lint": result.verification.lint},
+        )
         await queue.enqueue(conn, installation_id=run["installation_id"], kind="task_finalize",
                             payload={"run_id": run_id})
     log.info("task run reported", extra={"run_id": run_id, "exit_reason": result.exit_reason,

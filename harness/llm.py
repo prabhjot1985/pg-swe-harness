@@ -132,6 +132,9 @@ def _read_key(path: str | None, env: str) -> str:
     return os.environ.get(env, "")
 
 
+_GEMINI_EFFORT_BUDGET = {"low": 1024, "medium": 4096, "high": 8192}
+
+
 class GeminiChat:
     """Google Gemini chat backend via ``generateContent`` REST API."""
 
@@ -145,6 +148,8 @@ class GeminiChat:
     async def complete(self, req: ChatRequest) -> ChatResult:
         if not self._key:
             raise LLMError("GEMINI_API_KEY is not configured")
+        effort_budget = _GEMINI_EFFORT_BUDGET.get(req.effort, 4096)
+        thinking_budget = min(effort_budget, max(256, req.max_tokens // 2))
         payload: dict[str, Any] = {
             "contents": [{"role": "user", "parts": [{"text": req.user}]}],
             "generationConfig": {
@@ -152,6 +157,7 @@ class GeminiChat:
                 "temperature": 0,
                 "responseMimeType": "application/json",
                 "responseJsonSchema": req.schema,
+                "thinkingConfig": {"thinkingBudget": thinking_budget},
             },
         }
         system_parts = [{"text": block} for block in req.system_blocks if block]
@@ -176,8 +182,14 @@ class GeminiChat:
         finish = cand.get("finishReason")
         if finish in _GEMINI_REFUSAL_REASONS:
             raise LLMError("model refused the request")
+        u = body.get("usageMetadata") or {}
         if finish == "MAX_TOKENS":
-            raise LLMError("model output truncated at max_tokens")
+            cand_t = int(u.get("candidatesTokenCount") or 0)
+            thought_t = int(u.get("thoughtsTokenCount") or 0)
+            raise LLMError(
+                f"model output truncated at max_tokens "
+                f"(candidates={cand_t}, thoughts={thought_t})"
+            )
 
         parts = (cand.get("content") or {}).get("parts") or []
         text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
@@ -186,14 +198,16 @@ class GeminiChat:
         except ValueError as exc:
             raise LLMError(f"model returned invalid JSON: {exc}") from None
 
-        u = body.get("usageMetadata") or {}
         prompt_tokens = int(u.get("promptTokenCount") or 0)
         cached_tokens = int(u.get("cachedContentTokenCount") or 0)
-        output_tokens = int(u.get("candidatesTokenCount") or 0) + int(
-            u.get("thoughtsTokenCount") or 0
+        thought_tokens = int(u.get("thoughtsTokenCount") or 0)
+        output_tokens = int(u.get("candidatesTokenCount") or 0) + thought_tokens
+        usage = Usage(
+            input_tokens=prompt_tokens,
+            cached_input_tokens=cached_tokens,
+            output_tokens=output_tokens,
+            thinking_tokens=thought_tokens,
         )
-        usage = Usage(input_tokens=prompt_tokens, cached_input_tokens=cached_tokens,
-                      output_tokens=output_tokens)
         served_by = body.get("modelVersion") or req.model
         return ChatResult(data=data, usage=usage, model=served_by)
 

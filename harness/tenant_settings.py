@@ -48,6 +48,18 @@ def _pick(overrides: dict | None, dotted: str, default: Any) -> Any:
     return default if v is None else v
 
 
+def _repo_override(overrides: dict | None, repo_full_name: str | None, key: str) -> Any:
+    if not repo_full_name or not isinstance(overrides, dict):
+        return None
+    repos = overrides.get("repos")
+    if not isinstance(repos, dict):
+        return None
+    repo_cfg = repos.get(repo_full_name)
+    if not isinstance(repo_cfg, dict):
+        return None
+    return repo_cfg.get(key)
+
+
 def allow_fork_prs(settings: Settings, overrides: dict | None) -> bool:
     return bool(_pick(overrides, "security.allow_fork_prs", settings.allow_fork_prs))
 
@@ -83,7 +95,8 @@ class AgentSettings:
     wiki_min_confidence: float
 
 
-def agent_settings(settings: Settings, overrides: dict | None) -> AgentSettings:
+def agent_settings(settings: Settings, overrides: dict | None, *,
+                   repo_full_name: str | None = None) -> AgentSettings:
     # Token budget and backfill size are capped at the deployment default ("capped").
     budget = min(int(_pick(overrides, "review.token_budget", settings.review_token_budget)),
                  settings.review_token_budget)
@@ -91,10 +104,19 @@ def agent_settings(settings: Settings, overrides: dict | None) -> AgentSettings:
                              settings.code_backfill_max_files)),
                    settings.code_backfill_max_files)
     extra = tuple(_pick(overrides, "prune.patterns", []) or ())
+    review_mode = _repo_override(overrides, repo_full_name, "review_mode")
+    if review_mode is None:
+        review_mode = _pick(overrides, "review.mode", settings.review_mode)
+    review_model = _repo_override(overrides, repo_full_name, "review_model")
+    if review_model is None:
+        review_model = _pick(overrides, "review.model", settings.review_model)
+    summary_model = _repo_override(overrides, repo_full_name, "summary_model")
+    if summary_model is None:
+        summary_model = _pick(overrides, "summary.model", settings.summary_model)
     return AgentSettings(
-        review_mode=str(_pick(overrides, "review.mode", settings.review_mode)),
-        review_model=str(_pick(overrides, "review.model", settings.review_model)),
-        summary_model=str(_pick(overrides, "summary.model", settings.summary_model)),
+        review_mode=str(review_mode),
+        review_model=str(review_model),
+        summary_model=str(summary_model),
         prompt_version=str(_pick(overrides, "review.prompt_version", settings.prompt_version)),
         token_budget=budget,
         max_inline_comments=int(_pick(overrides, "review.max_inline_comments",
@@ -159,6 +181,7 @@ class TaskSettings:
     egress_allowlist: tuple[str, ...]
     max_concurrent_sandboxes_per_install: int
     keep_transcripts: bool
+    thinking_budget: int | None = None
 
     def enabled_for(self, full_name: str) -> bool:
         return "*" in self.enabled_repos or full_name in self.enabled_repos
@@ -169,22 +192,42 @@ class TaskSettings:
 
 
 def task_settings(settings: Settings, overrides: dict | None, *,
-                  public_repo: bool = False) -> TaskSettings:
+                  public_repo: bool = False,
+                  repo_full_name: str | None = None) -> TaskSettings:
     """Effective task settings. Capped values never exceed the deployment default."""
-    def capped(key: str, default, lo=None):
-        v = type(default)(_pick(overrides, key, default))
+    def capped(key: str, default, lo=None, *, repo_key: str | None = None):
+        repo_val = _repo_override(overrides, repo_full_name, repo_key) if repo_key else None
+        raw = repo_val if repo_val is not None else _pick(overrides, key, default)
+        v = type(default)(raw)
         v = min(v, default)
         return max(v, lo) if lo is not None else v
 
     enabled = _get(overrides, "task.enabled_repos")
     if enabled is None:
         enabled = ["*"] if settings.task_enabled else []
-    runner = str(_pick(overrides, "agent.runner", settings.agent_runner))
+    runner_val = _repo_override(overrides, repo_full_name, "agent_runner")
+    if runner_val is None:
+        runner_val = _pick(overrides, "agent.runner", settings.agent_runner)
+    runner = str(runner_val)
     if runner not in settings.agent_runner_allowlist:
         runner = settings.agent_runner
-    model = str(_pick(overrides, "agent.model", settings.agent_model))
+    model_val = _repo_override(overrides, repo_full_name, "agent_model")
+    if model_val is None:
+        model_val = _pick(overrides, "agent.model", settings.agent_model)
+    model = str(model_val)
     if settings.agent_model_allowlist and model not in settings.agent_model_allowlist:
         model = settings.agent_model
+    max_turns = capped("agent.max_turns", settings.agent_max_turns, 1, repo_key="agent_max_turns")
+    raw_thinking = _repo_override(overrides, repo_full_name, "thinking_budget")
+    if raw_thinking is None:
+        raw_thinking = _get(overrides, "agent.thinking_budget")
+    thinking_budget = (
+        int(raw_thinking) if raw_thinking is not None else settings.agent_thinking_budget
+    )
+    if thinking_budget is not None:
+        thinking_budget = max(0, thinking_budget)
+        if settings.agent_thinking_budget is not None:
+            thinking_budget = min(thinking_budget, settings.agent_thinking_budget)
     perm = str(_pick(overrides, "task.min_trigger_permission",
                      settings.task_min_trigger_permission))
     if PERMISSION_LEVELS.get(perm, 0) < PERMISSION_LEVELS["write"] and public_repo:
@@ -197,7 +240,7 @@ def task_settings(settings: Settings, overrides: dict | None, *,
         enabled_repos=tuple(enabled),
         runner=runner,
         model=model,
-        max_turns=settings.agent_max_turns,
+        max_turns=max_turns,
         trigger_label=str(_pick(overrides, "task.trigger_label", settings.task_trigger_label)),
         project_ready_status=str(_pick(overrides, "task.project_ready_status",
                                        settings.task_project_ready_status)),
@@ -208,7 +251,8 @@ def task_settings(settings: Settings, overrides: dict | None, *,
         sandbox_disk_gib=capped("task.sandbox_disk_gib", settings.task_sandbox_disk_gib),
         setup_timeout_s=capped("task.setup_timeout_s", settings.task_setup_timeout_s, 30),
         max_wall_clock_s=capped("task.max_wall_clock_s", settings.task_max_wall_clock_s, 300),
-        max_usd_per_run=capped("task.max_usd_per_run", settings.task_max_usd_per_run),
+        max_usd_per_run=capped("task.max_usd_per_run", settings.task_max_usd_per_run,
+                               repo_key="max_usd_per_run"),
         max_iterations=int(_pick(overrides, "task.max_iterations",
                                  settings.task_max_iterations)),
         total_budget_multiplier=settings.task_total_budget_multiplier,
@@ -230,4 +274,5 @@ def task_settings(settings: Settings, overrides: dict | None, *,
             settings.task_max_concurrent_sandboxes_per_install, 1),
         keep_transcripts=bool(_pick(overrides, "task.keep_transcripts",
                                     settings.task_keep_transcripts)),
+        thinking_budget=thinking_budget,
     )

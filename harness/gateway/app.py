@@ -33,7 +33,7 @@ import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from harness import spend
+from harness import secrets_store, spend
 from harness.config import Settings, get_settings
 from harness.db.pool import api_pool
 from harness.spend import UnpricedModel, Usage
@@ -49,6 +49,7 @@ class Admitted:
     task_id: int
     installation_id: int
     remaining_usd: Decimal
+    thinking_budget: int | None = None
 
 
 def _key(path: str | None, env: str) -> str:
@@ -92,16 +93,20 @@ def usage_anthropic(u: dict[str, Any]) -> Usage:
 def usage_openai(u: dict[str, Any]) -> Usage:
     inp = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
     details = u.get("input_tokens_details") or u.get("prompt_tokens_details") or {}
+    out_details = u.get("output_tokens_details") or u.get("completion_tokens_details") or {}
     out = int(u.get("output_tokens") or u.get("completion_tokens") or 0)
     return Usage(input_tokens=inp, cached_input_tokens=int(details.get("cached_tokens") or 0),
-                 output_tokens=out)
+                 output_tokens=out,
+                 thinking_tokens=int(out_details.get("reasoning_tokens") or 0))
 
 
 def usage_gemini(u: dict[str, Any]) -> Usage:
     inp = int(u.get("promptTokenCount") or 0)
     cached = int(u.get("cachedContentTokenCount") or 0)
-    out = int(u.get("candidatesTokenCount") or 0) + int(u.get("thoughtsTokenCount") or 0)
-    return Usage(input_tokens=inp, cached_input_tokens=cached, output_tokens=out)
+    thoughts = int(u.get("thoughtsTokenCount") or 0)
+    out = int(u.get("candidatesTokenCount") or 0) + thoughts
+    return Usage(input_tokens=inp, cached_input_tokens=cached, output_tokens=out,
+                 thinking_tokens=thoughts)
 
 
 def _usage_for(provider: str, u: dict[str, Any]) -> Usage:
@@ -129,7 +134,8 @@ class Gateway:
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 "SELECT id, task_id, installation_id, status, deadline_at, budget_usd,"
-                " cost_usd, failure_reason FROM task_runs WHERE run_token_hash = %s",
+                " cost_usd, failure_reason, run_spec->>'thinking_budget' AS thinking_budget"
+                " FROM task_runs WHERE run_token_hash = %s",
                 (digest,))
             run = await cur.fetchone()
             if run is None:
@@ -143,7 +149,9 @@ class Gateway:
         if remaining <= 0 or run["failure_reason"] == "budget_exceeded":
             await self._mark_exceeded(run["id"])
             return "budget exceeded"
-        return Admitted(run["id"], run["task_id"], run["installation_id"], remaining)
+        tb = int(run["thinking_budget"]) if run.get("thinking_budget") is not None else None
+        return Admitted(run["id"], run["task_id"], run["installation_id"], remaining,
+                        thinking_budget=tb)
 
     async def _mark_exceeded(self, run_id: int) -> None:
         async with self.pool.connection() as conn, conn.transaction():
@@ -173,6 +181,7 @@ class Gateway:
             cur = await conn.execute(
                 """
                 UPDATE task_runs SET cost_usd = cost_usd + %(c)s,
+                  thinking_tokens = thinking_tokens + %(t)s,
                   token_usage = jsonb_build_object(
                     'input', COALESCE((token_usage->>'input')::bigint, 0) + %(i)s,
                     'cached_input', COALESCE((token_usage->>'cached_input')::bigint, 0) + %(ci)s,
@@ -180,8 +189,8 @@ class Gateway:
                     'calls', COALESCE((token_usage->>'calls')::bigint, 0) + 1)
                 WHERE id = %(r)s RETURNING cost_usd, budget_usd
                 """,
-                {"c": cost, "i": usage.input_tokens, "ci": usage.cached_input_tokens,
-                 "o": usage.output_tokens, "r": run.run_id})
+                {"c": cost, "t": usage.thinking_tokens, "i": usage.input_tokens,
+                 "ci": usage.cached_input_tokens, "o": usage.output_tokens, "r": run.run_id})
             row = await cur.fetchone()
             await conn.execute("UPDATE tasks SET spend_usd = spend_usd + %s WHERE id = %s",
                                (cost, run.task_id))
@@ -214,6 +223,13 @@ class Gateway:
                 if cap is None:
                     return _error(400, provider, f"model {model!r} is not allowed")
                 gen_cfg["maxOutputTokens"] = cap
+                if run.thinking_budget is not None:
+                    tcfg = gen_cfg.setdefault("thinkingConfig", {})
+                    existing_tb = tcfg.get("thinkingBudget")
+                    tcfg["thinkingBudget"] = (
+                        min(int(existing_tb), run.thinking_budget)
+                        if existing_tb is not None else run.thinking_budget
+                    )
             else:
                 cap_key = {"/v1/messages": "max_tokens", "/responses": "max_output_tokens",
                            "/chat/completions": "max_completion_tokens"}[upstream_path]
@@ -222,22 +238,32 @@ class Gateway:
                 if cap is None:
                     return _error(400, provider, f"model {model!r} is not allowed")
                 body[cap_key] = cap
+                if provider == "anthropic" and run.thinking_budget is not None:
+                    thinking = body.get("thinking")
+                    if isinstance(thinking, dict) and "budget_tokens" in thinking:
+                        thinking["budget_tokens"] = min(
+                            int(thinking["budget_tokens"]), run.thinking_budget
+                        )
                 if upstream_path == "/chat/completions":
                     body.pop("max_tokens", None)
                     if stream:
                         body["stream_options"] = {**(body.get("stream_options") or {}),
                                                   "include_usage": True}
+        async with self.pool.connection() as conn:
+            byok_key = await secrets_store.get_provider_key(
+                conn, self.settings, run.installation_id, provider
+            )
         if provider == "anthropic":
             url = self.settings.gateway_anthropic_url.rstrip("/") + upstream_path
-            headers = {"x-api-key": self.anthropic_key}
+            headers = {"x-api-key": byok_key or self.anthropic_key}
             params = dict(request.query_params)
         elif provider == "gemini":
             url = self.settings.gateway_gemini_url.rstrip("/") + upstream_path
-            headers = {"x-goog-api-key": self.gemini_key}
+            headers = {"x-goog-api-key": byok_key or self.gemini_key}
             params = {k: v for k, v in request.query_params.items() if k != "key"}
         else:
             url = self.settings.gateway_openai_url.rstrip("/") + upstream_path
-            headers = {"Authorization": f"Bearer {self.openai_key}"}
+            headers = {"Authorization": f"Bearer {byok_key or self.openai_key}"}
             params = dict(request.query_params)
         for h in PASS_HEADERS:
             if h in request.headers:

@@ -11,6 +11,9 @@ from fastapi.responses import JSONResponse
 
 from harness import intake
 from harness.api.admin import router as admin_router
+from harness.api.auth import router as auth_router
+from harness.api.portal import router as portal_router
+from harness.api.sse import TaskBroadcaster
 from harness.config import Settings, get_settings
 from harness.db.pool import api_pool
 from harness.github.webhooks import verify_signature
@@ -23,17 +26,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     pool = api_pool(settings)
 
+    broadcaster = TaskBroadcaster(settings.database_url)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await pool.open()
+        await broadcaster.start()
         try:
             yield
         finally:
+            await broadcaster.stop()
+            if getattr(app.state, "_owns_oauth_http_client", False) \
+                    and app.state.oauth_http_client is not None:
+                await app.state.oauth_http_client.aclose()
             await pool.close()
 
     app = FastAPI(title="pg-swe-harness", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.settings = settings
     app.state.pool = pool
+    app.state.task_broadcaster = broadcaster
+    app.state.oauth_http_client = None
     app.state.github_app = None  # mints read-only tokens for sandboxes (task-runs/git-token)
     if settings.github_app_id and settings.github_private_key_path:
         from pathlib import Path
@@ -93,5 +105,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse({"outcome": outcome})
 
     app.include_router(admin_router)
+    app.include_router(auth_router)
+    app.include_router(portal_router)
     app.include_router(task_runs_router)
     return app

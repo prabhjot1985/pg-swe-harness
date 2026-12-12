@@ -1,7 +1,7 @@
 # Local development. Quick start:
 #   make env            # create deploy/docker-compose/.env + secrets/ placeholders, then edit them
 #   make sandbox-image  # once, only needed for the Task Orchestrator (M2)
-#   make up             # Postgres, migrations, API (:8080), worker (all agents), gateway, egress proxy
+#   make up             # Postgres, migrations, API (:8080), Portal (:3000), worker, gateway, egress proxy
 # `make help` lists every target.
 
 COMPOSE_DIR := deploy/docker-compose
@@ -9,6 +9,7 @@ COMPOSE     := docker compose -f $(COMPOSE_DIR)/docker-compose.yml
 ENV_FILE    := $(COMPOSE_DIR)/.env
 SECRETS     := $(COMPOSE_DIR)/secrets
 API         ?= http://127.0.0.1:8080
+PORTAL      ?= http://127.0.0.1:3000
 VENV        := .venv
 PY          := $(VENV)/bin/python
 HARNESS     := $(VENV)/bin/harness
@@ -27,7 +28,7 @@ NATIVE_ENV = set -a; [ -f $(ENV_FILE) ] && . ./$(ENV_FILE); set +a; \
   true
 
 .PHONY: help env install up down clean restart ps logs wait sandbox-image db \
-        migrate api worker gateway egress-proxy doctor status \
+        migrate api worker gateway egress-proxy portal portal-build doctor status \
         test-db test-db-down test test-unit lint fmt check \
         eval-guardrails eval-tasks eval-review
 
@@ -49,13 +50,16 @@ install: ## Create .venv and install the package with dev extras
 
 # ---------------------------------------------------------------- full stack (Docker)
 
-up: env ## Build and start the whole stack (all agents run in the worker); waits for the API
+up: env ## Build and start the whole stack (all agents + Tenant Portal); waits for API and Portal
 	$(COMPOSE) up -d --build
 	@$(MAKE) --no-print-directory wait
 
-wait: ## Wait until the API answers /readyz
+wait: ## Wait until the API (/readyz) and Tenant Portal (/healthz) answer
 	@printf 'waiting for the API'; for i in $$(seq 1 90); do \
-	  curl -fsS $(API)/readyz >/dev/null 2>&1 && { echo ' ready'; exit 0; }; printf .; sleep 1; done; \
+	  curl -fsS $(API)/readyz >/dev/null 2>&1 && { echo ' ready'; break; }; printf .; sleep 1; \
+	  [ $$i -eq 90 ] && { echo ' timed out'; $(COMPOSE) ps; exit 1; }; done
+	@printf 'waiting for the Portal'; for i in $$(seq 1 90); do \
+	  curl -fsS $(PORTAL)/healthz >/dev/null 2>&1 && { echo ' ready ($(PORTAL))'; exit 0; }; printf .; sleep 1; done; \
 	  echo ' timed out'; $(COMPOSE) ps; exit 1
 
 sandbox-image: ## Build the Task Orchestrator sandbox image (pg-swe-harness/sandbox:dev)
@@ -98,6 +102,12 @@ gateway: ## Run the sandbox LLM gateway natively on :8090
 
 egress-proxy: ## Run the sandbox egress allowlist proxy natively on :3128
 	@$(NATIVE_ENV); $(HARNESS) egress-proxy --port 3128
+
+portal: ## Run the Tenant Portal Vite dev server natively on :3000
+	cd portal && npm run dev
+
+portal-build: ## Typecheck and build the Tenant Portal production bundle
+	cd portal && npm run build
 
 doctor: ## Check the GitHub App grant and every installation
 	@$(NATIVE_ENV); $(HARNESS) doctor github

@@ -384,10 +384,17 @@ async def test_gemini_chat_request_usage_and_errors():
     assert body["generationConfig"]["responseJsonSchema"] == {"type": "object"}
     assert body["generationConfig"]["responseMimeType"] == "application/json"
     assert body["generationConfig"]["maxOutputTokens"] == 2048
+    assert body["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 1024}
     assert result.data == {"ok": True}
     assert result.model == "gemini-2.5-pro-001"
     assert (result.usage.input_tokens, result.usage.cached_input_tokens,
-            result.usage.output_tokens) == (1000, 800, 20)
+            result.usage.output_tokens, result.usage.thinking_tokens) == (1000, 800, 20, 5)
+
+    # High effort with large max_tokens uses 8192 thinking budget.
+    req_large = ChatRequest(model="gemini-2.5-pro", system_blocks=[], user="diff",
+                            schema={"type": "object"}, max_tokens=32_768, effort="high")
+    await chat.complete(req_large)
+    assert seen[-1][2]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 8192}
 
     def _err_chat(payload: dict) -> GeminiChat:
         c = httpx.AsyncClient(transport=httpx.MockTransport(
