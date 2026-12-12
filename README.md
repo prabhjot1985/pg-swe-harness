@@ -247,6 +247,16 @@ Each stack has the same module structure (`network`, `database`, `control-plane`
 
 ---
 
+## Documentation
+
+| Document | Scope |
+|---|---|
+| [`docs/architecture.md`](./docs/architecture.md) | Processes, ports, Postgres state ownership, end-to-end data flows, security boundaries |
+| [`docs/components/index.md`](./docs/components/index.md) | Component docs: API, Worker/Queue, Agents, Task Orchestrator, Sandbox, Gateway, Egress Proxy, Spend, Evals |
+| [`docs/local-development.md`](./docs/local-development.md) | Local Docker Compose setup, Gemini vs Anthropic config, UI-free onboarding, troubleshooting |
+
+---
+
 ## Specifications
 
 | Document | Scope |

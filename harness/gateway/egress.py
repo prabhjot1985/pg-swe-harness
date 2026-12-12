@@ -93,8 +93,9 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
 
 
 class EgressProxy:
-    def __init__(self, resolver):
+    def __init__(self, resolver, *, internal_endpoints: set[tuple[str, int]] | None = None):
         self.resolver = resolver
+        self.internal_endpoints = internal_endpoints or set()
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -124,7 +125,8 @@ class EgressProxy:
             host, _, port_s = hostport.partition(":")
             port = int(port_s) if port_s.isdigit() else 80
         host = host.strip("[]")
-        if port not in ALLOWED_PORTS or not host_allowed(host, allowlist):
+        is_internal = (host.lower(), port) in self.internal_endpoints
+        if not is_internal and (port not in ALLOWED_PORTS or not host_allowed(host, allowlist)):
             log.info("egress denied", extra={"host": host, "port": port})
             return await self._reply(writer, 403, f"egress to {host}:{port} is not allowed")
         try:
@@ -158,11 +160,20 @@ class EgressProxy:
 
 
 async def serve(settings: Settings, host: str = "0.0.0.0", port: int = 3128) -> None:
+    from urllib.parse import urlparse
+
     from harness.db.pool import api_pool
+
+    internal_endpoints: set[tuple[str, int]] = set()
+    if settings.sandbox_gateway_url:
+        parsed = urlparse(settings.sandbox_gateway_url)
+        if parsed.hostname:
+            default_port = 443 if parsed.scheme == "https" else 80
+            internal_endpoints.add((parsed.hostname.lower(), parsed.port or default_port))
 
     pool = api_pool(settings)
     await pool.open()
-    proxy = EgressProxy(RunResolver(pool, settings))
+    proxy = EgressProxy(RunResolver(pool, settings), internal_endpoints=internal_endpoints)
     server = await asyncio.start_server(proxy.handle, host, port, limit=MAX_HEADER)
     log.info("egress proxy listening", extra={"port": port})
     try:

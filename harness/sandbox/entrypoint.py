@@ -37,9 +37,13 @@ from typing import Any
 from harness.sandbox.runners import RUNNERS, RunnerRequest
 
 WORK = Path(os.environ.get("HARNESS_WORK_DIR", "/work"))
-SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SAFE_PATH = (
+    "/usr/local/go/bin:/usr/local/cargo/bin:"
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
 PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy",
               "no_proxy")
+TOOLCHAIN_VARS = ("GOROOT", "RUSTUP_HOME", "CARGO_HOME")
 HEARTBEAT_S = 60
 REPORT_RESERVE_S = 60      # time kept back to verify and report before the deadline
 TAIL_CHARS = 4000
@@ -139,9 +143,13 @@ def clean_env(user: pwd.struct_passwd | None, extra: dict[str, str] | None = Non
            "TERM": "dumb", "CI": "1", "GIT_TERMINAL_PROMPT": "0"}
     if user:
         env["USER"] = env["LOGNAME"] = user.pw_name
-    for k in PROXY_VARS:
+    for k in (*PROXY_VARS, *TOOLCHAIN_VARS):
         if k in os.environ:
             env[k] = os.environ[k]
+    if user is not None:
+        # Isolate writable Cargo caches per user (agent vs verify) while keeping
+        # /usr/local/cargo/bin on PATH and RUSTUP_HOME read-only.
+        env["CARGO_HOME"] = os.path.join(home, ".cargo")
     env.update(extra or {})
     return env
 
@@ -415,7 +423,7 @@ def main(argv: list[str] | None = None) -> int:
         git_token = os.environ.get("HARNESS_GIT_TOKEN") or cb.post("git-token").get("token", "")
         secrets.append(git_token)
         clone(spec, repo, git_token)
-        code, version = run(runner.version_command, env=clean_env(agent), timeout=30)
+        code, version = run(runner.version_command, user=agent, env=clean_env(agent), timeout=30)
         result["runner_version"] = version.strip()[:100] if code == 0 else None
         write_instructions(spec, repo)
         chown_tree(repo, agent)
