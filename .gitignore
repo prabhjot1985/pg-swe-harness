@@ -17,9 +17,12 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+# Build & Frontend
 dist/
 build/
 *.egg-info/
+node_modules/
+portal/dist/
 
 # Ephemeral Worker Git Workspaces & Eval Artifacts
 tmp/

@@ -48,6 +48,16 @@ class Settings(BaseSettings):
     # Operator API bearer token (spec.md §10).
     admin_token: SecretStr = SecretStr("")
 
+    # M3 Tenant Portal & OAuth/BYOK settings.
+    portal_url: str = "http://localhost:3000"
+    github_oauth_client_id: str | None = None
+    github_oauth_client_secret: SecretStr = SecretStr("")
+    github_oauth_base_url: str = "https://github.com"
+    github_api_base_url: str = "https://api.github.com"
+    session_secret: SecretStr = SecretStr("")
+    session_ttl_hours: int = 168
+    secrets_key: SecretStr = SecretStr("")
+
     # Provider preset: 'anthropic' or 'gemini'. Setting HARNESS_LLM_PROVIDER=gemini
     # switches unset model/runner/embedding defaults to Gemini; explicit overrides still win.
     llm_provider: Literal["anthropic", "gemini"] = "anthropic"
@@ -146,6 +156,7 @@ class Settings(BaseSettings):
     agent_model: str = "claude-opus-5-5"
     agent_model_allowlist: list[str] = Field(default_factory=list)  # empty: any priced model
     agent_max_turns: int = 200
+    agent_thinking_budget: int | None = None
     task_enabled: bool = False
     task_trigger_label: str = "agent:ready"
     task_project_ready_status: str = "Agent Ready"
@@ -225,7 +236,7 @@ class Settings(BaseSettings):
     def _drop_blank_overrides(cls, data: Any) -> Any:
         if isinstance(data, dict):
             for key in ("review_model", "summary_model", "agent_runner", "agent_model",
-                        "embedding_model"):
+                        "embedding_model", "github_oauth_client_id", "agent_thinking_budget"):
                 if data.get(key) == "":
                     data = dict(data)
                     data.pop(key, None)

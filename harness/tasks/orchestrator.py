@@ -92,7 +92,8 @@ async def _load(conn, task_id: int, *, lock: bool = False) -> dict | None:
 
 
 def _settings(ctx, task: dict) -> tenant_settings.TaskSettings:
-    return tenant_settings.task_settings(ctx.settings, task["install_settings"])
+    return tenant_settings.task_settings(
+        ctx.settings, task["install_settings"], repo_full_name=task.get("full_name"))
 
 
 async def _task_notice(ctx, task: dict, gh, reason: str) -> None:
@@ -334,6 +335,7 @@ async def handle_task_start(ctx) -> None:
         "base_sha": base_sha, "start_sha": start_sha, "branch": task["branch"],
         "branch_existed": branch_head is not None,
         "runner": runner, "model": ts.model, "max_turns": ts.max_turns,
+        "thinking_budget": ts.thinking_budget,
         "prompt": prompt, "instructions_file": RUNNERS[runner],
         "instructions_section": instructions, "setup_timeout_s": ts.setup_timeout_s,
         "deadline_epoch": deadline.timestamp(), "in_run_test_retries": ts.in_run_test_retries,
@@ -364,6 +366,13 @@ async def handle_task_start(ctx) -> None:
              deadline))
         run_id = (await cur.fetchone())["id"]
         await conn.execute(
+            "INSERT INTO task_run_events (installation_id, task_id, run_id, kind, phase,"
+            " message, meta) VALUES (%s, %s, %s, 'status', 'starting', %s, %s)",
+            (iid, task["id"], run_id,
+             f"Queued run (runner={runner}, model={ts.model}, trigger={trigger})",
+             Jsonb({"runner": runner, "model": ts.model, "trigger": trigger})),
+        )
+        await conn.execute(
             "UPDATE tasks SET status = 'running', spec = %s, pending_feedback = '[]',"
             " last_error = NULL, updated_at = now() WHERE id = %s",
             (Jsonb({**spec.model_dump(mode="json"),
@@ -385,6 +394,12 @@ async def handle_task_start(ctx) -> None:
     async with ctx.pool.connection() as conn, conn.transaction():
         await conn.execute("UPDATE task_runs SET sandbox_ref = %s WHERE id = %s",
                            (ref.ref, run_id))
+        await conn.execute(
+            "INSERT INTO task_run_events (installation_id, task_id, run_id, kind, phase,"
+            " message, meta) VALUES (%s, %s, %s, 'status', 'launched', %s, %s)",
+            (iid, task["id"], run_id, f"Sandbox launched ({ref.provider}: {ref.ref[:40]})",
+             Jsonb({"provider": ref.provider, "sandbox_ref": ref.ref})),
+        )
     if task["iterations"] == 0 and trigger == "intake":
         await src.write_status("started", ts, run=run_id)
     elif task["pr_number"]:
@@ -442,9 +457,15 @@ async def _infra_failure(ctx, task: dict, run_id: int, reason: str) -> None:
     """Mark the run failed and retry the same iteration as a new attempt (§11)."""
     async with ctx.pool.connection() as conn, conn.transaction():
         await conn.execute(
-            "UPDATE task_runs SET status = 'failed', failure_reason = %s, finished_at = now()"
+            "UPDATE task_runs SET status = 'failed', current_phase = 'failed',"
+            " failure_reason = %s, finished_at = now()"
             " WHERE id = %s AND status IN ('starting', 'running', 'reporting')",
             (reason, run_id))
+        await conn.execute(
+            "INSERT INTO task_run_events (installation_id, task_id, run_id, kind, phase,"
+            " message) VALUES (%s, %s, %s, 'error', 'failed', %s)",
+            (task["installation_id"], task["id"], run_id, reason[:500]),
+        )
         await _retry_or_fail(conn, ctx.settings, task["id"], reason)
 
 
@@ -673,15 +694,30 @@ async def _finish_run(ctx, run: dict, task: dict, *, run_status: str, reason: st
     """One fenced transaction: run, task (and PR row), job done; then pending feedback."""
     async with ctx.pool.connection() as conn, conn.transaction():
         cur = await conn.execute(
-            "UPDATE task_runs SET status = %s, failure_reason = %s, finished_at = now(),"
-            " verification = COALESCE(%s, verification),"
+            "UPDATE task_runs SET status = %s, current_phase = %s, failure_reason = %s,"
+            " finished_at = now(), verification = COALESCE(%s, verification),"
             " result = CASE WHEN %s::text IS NULL THEN result"
             "   ELSE result || jsonb_build_object('pushed_sha', %s::text) END"
             " WHERE id = %s AND status = 'reporting'",
-            (run_status, reason, Jsonb(verification) if verification else None, pushed_sha,
+            (run_status, "done" if run_status == "succeeded" else run_status,
+             reason, Jsonb(verification) if verification else None, pushed_sha,
              pushed_sha, run["id"]))
         if cur.rowcount == 0:
             return False
+        summary_msg = (
+            f"Published PR #{pr['number']}" if pr is not None
+            else f"Run finished ({run_status}" + (f": {reason}" if reason else "") + ")"
+        )
+        await conn.execute(
+            "INSERT INTO task_run_events (installation_id, task_id, run_id, kind, phase,"
+            " message, meta) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (task["installation_id"], task["id"], run["id"],
+             "guardrails" if run_status in ("succeeded", "rejected") else "status",
+             "done" if run_status == "succeeded" else run_status,
+             summary_msg[:500],
+             Jsonb({"run_status": run_status, "reason": reason,
+                    "pr_number": pr["number"] if pr else None})),
+        )
         pr_id = None
         if pr is not None:
             cur = await conn.execute(

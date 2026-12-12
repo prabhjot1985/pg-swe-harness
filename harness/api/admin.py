@@ -162,32 +162,43 @@ async def list_jobs(request: Request, op: Op,
         return {"jobs": await cur.fetchall()}
 
 
+async def retry_job_in_db(conn, job_id: int, *, installation_id: int | None = None) -> dict:
+    clauses = ["id = %s"]
+    params: list = [job_id]
+    if installation_id is not None:
+        clauses.append("installation_id = %s")
+        params.append(installation_id)
+    cur = await conn.execute(
+        f"SELECT installation_id, serial_key, status FROM jobs"
+        f" WHERE {' AND '.join(clauses)} FOR UPDATE",
+        params,
+    )
+    job = await cur.fetchone()
+    if job is None:
+        raise HTTPException(404, "job not found")
+    if job["status"] != "dead":
+        raise HTTPException(409, f"job is {job['status']}, not dead")
+    if job["serial_key"] is not None:
+        cur = await conn.execute(
+            "SELECT id FROM jobs WHERE serial_key = %s AND status = 'pending'",
+            (job["serial_key"],),
+        )
+        other = await cur.fetchone()
+        if other is not None:
+            raise HTTPException(409, f"pending job {other['id']} already holds the key")
+    await conn.execute(
+        "UPDATE jobs SET status = 'pending', attempts = 0, run_at = now(),"
+        " lock_token = NULL, locked_at = NULL, locked_by = NULL, finished_at = NULL"
+        " WHERE id = %s",
+        (job_id,),
+    )
+    return job
+
+
 @router.post("/jobs/{job_id}/retry")
 async def retry_job(request: Request, op: Op, job_id: int) -> dict:
     async with _pool(request).connection() as conn, conn.transaction():
-        cur = await conn.execute(
-            "SELECT installation_id, serial_key, status FROM jobs WHERE id = %s FOR UPDATE",
-            (job_id,),
-        )
-        job = await cur.fetchone()
-        if job is None:
-            raise HTTPException(404, "job not found")
-        if job["status"] != "dead":
-            raise HTTPException(409, f"job is {job['status']}, not dead")
-        if job["serial_key"] is not None:
-            cur = await conn.execute(
-                "SELECT id FROM jobs WHERE serial_key = %s AND status = 'pending'",
-                (job["serial_key"],),
-            )
-            other = await cur.fetchone()
-            if other is not None:
-                raise HTTPException(409, f"pending job {other['id']} already holds the key")
-        await conn.execute(
-            "UPDATE jobs SET status = 'pending', attempts = 0, run_at = now(),"
-            " lock_token = NULL, locked_at = NULL, locked_by = NULL, finished_at = NULL"
-            " WHERE id = %s",
-            (job_id,),
-        )
+        job = await retry_job_in_db(conn, job_id)
     audit("job.retry", actor=op.actor, installation_id=job["installation_id"],
           request_id=op.request_id, job_id=job_id)
     return {"id": job_id, "status": "pending"}
@@ -250,6 +261,19 @@ class QueueOverrides(_Strict):
 class AgentRunnerOverrides(_Strict):
     runner: str | None = None
     model: str | None = None
+    max_turns: int | None = Field(None, ge=1, le=500)
+    thinking_budget: int | None = Field(None, ge=0, le=64_000)
+
+
+class RepoOverrides(_Strict):
+    review_mode: Literal["live", "shadow"] | None = None
+    review_model: str | None = None
+    summary_model: str | None = None
+    agent_runner: str | None = None
+    agent_model: str | None = None
+    agent_max_turns: int | None = Field(None, ge=1, le=500)
+    thinking_budget: int | None = Field(None, ge=0, le=64_000)
+    max_usd_per_run: Decimal | None = Field(None, gt=0)
 
 
 class TaskOverrides(_Strict):
@@ -290,12 +314,10 @@ class TenantSettings(_Strict):
     queue: QueueOverrides | None = None
     agent: AgentRunnerOverrides | None = None
     task: TaskOverrides | None = None
+    repos: dict[Annotated[str, Field(min_length=1, max_length=200)], RepoOverrides] | None = None
 
 
-@router.put("/installations/{installation_id}/settings")
-async def put_settings(request: Request, op: Op, installation_id: int,
-                       body: TenantSettings) -> dict:
-    settings = request.app.state.settings
+def validate_tenant_settings(settings, body: TenantSettings) -> None:
     if body.spend and body.spend.ceiling_usd is not None \
             and body.spend.ceiling_usd > settings.spend_max_ceiling_usd:
         raise HTTPException(422, f"spend.ceiling_usd exceeds the deployment maximum "
@@ -317,6 +339,31 @@ async def put_settings(request: Request, op: Op, installation_id: int,
                 settings.agent_model_allowlist
                 and body.agent.model not in settings.agent_model_allowlist)):
         raise HTTPException(422, "agent.model must be a priced, allowed model")
+    for repo_name, repo_cfg in (body.repos or {}).items():
+        for label, model in (("review_model", repo_cfg.review_model),
+                             ("summary_model", repo_cfg.summary_model)):
+            if model is not None and model not in settings.pricing:
+                raise HTTPException(
+                    422, f"repos.{repo_name}.{label} must be a priced model: "
+                         f"{sorted(settings.pricing)}")
+        if repo_cfg.agent_runner is not None \
+                and repo_cfg.agent_runner not in settings.agent_runner_allowlist:
+            raise HTTPException(
+                422, f"repos.{repo_name}.agent_runner must be one of "
+                     f"{settings.agent_runner_allowlist}")
+        if repo_cfg.agent_model is not None and (
+                repo_cfg.agent_model not in settings.pricing or (
+                    settings.agent_model_allowlist
+                    and repo_cfg.agent_model not in settings.agent_model_allowlist)):
+            raise HTTPException(
+                422, f"repos.{repo_name}.agent_model must be a priced, allowed model")
+
+
+@router.put("/installations/{installation_id}/settings")
+async def put_settings(request: Request, op: Op, installation_id: int,
+                       body: TenantSettings) -> dict:
+    settings = request.app.state.settings
+    validate_tenant_settings(settings, body)
     overrides = body.model_dump(mode="json", exclude_none=True)
     async with _pool(request).connection() as conn, conn.transaction():
         cur = await conn.execute(
@@ -375,32 +422,44 @@ async def rerun_review(request: Request, op: Op, body: RerunRequest) -> dict:
 RuleStatus = Literal["active", "superseded", "deprecated"]
 
 
+async def list_rules_data(conn, *, min_conf: float, installation_id: int,
+                          repo_id: int | None = None, status: RuleStatus | None = "active",
+                          flagged: bool = False, limit: int = 200) -> list[dict]:
+    clauses, params = ["k.installation_id = %s"], [installation_id]
+    if repo_id is not None:
+        clauses.append("k.repo_id = %s")
+        params.append(repo_id)
+    if status is not None:
+        clauses.append("k.status = %s")
+        params.append(status)
+    if flagged:  # manual rules that feedback would have deprecated (§5.3)
+        clauses.append("k.source_type = 'manual_doc' AND k.confidence < 0.35")
+    params.append(limit)
+    cur = await conn.execute(
+        f"""SELECT k.id, k.repo_id, r.full_name AS repo_full_name, k.source_type,
+                   k.source_pr_number, k.topic_category, k.rule_description, k.status,
+                   k.status_reason, k.superseded_by, k.reinforcement_count, k.confidence,
+                   k.embedding_model, k.last_reinforced_at, k.created_at,
+                   k.confidence >= %s AS injected
+            FROM agent_wiki_knowledge k
+            LEFT JOIN repositories r ON r.id = k.repo_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY k.id LIMIT %s""",
+        [min_conf, *params])
+    return await cur.fetchall()
+
+
 @router.get("/wiki/rules")
 async def list_rules(request: Request, op: Op, installation_id: int,
                      repo_id: int | None = None, status: RuleStatus | None = "active",
                      flagged: bool = False,
                      limit: Annotated[int, Query(ge=1, le=1000)] = 200) -> dict:
     min_conf = request.app.state.settings.wiki_min_confidence
-    clauses, params = ["installation_id = %s"], [installation_id]
-    if repo_id is not None:
-        clauses.append("repo_id = %s")
-        params.append(repo_id)
-    if status is not None:
-        clauses.append("status = %s")
-        params.append(status)
-    if flagged:  # manual rules that feedback would have deprecated (§5.3)
-        clauses.append("source_type = 'manual_doc' AND confidence < 0.35")
-    params.append(limit)
     async with _pool(request).connection() as conn:
-        cur = await conn.execute(
-            f"""SELECT id, repo_id, source_type, source_pr_number, topic_category,
-                       rule_description, status, status_reason, superseded_by,
-                       reinforcement_count, confidence, embedding_model, last_reinforced_at,
-                       created_at, confidence >= %s AS injected
-                FROM agent_wiki_knowledge WHERE {' AND '.join(clauses)}
-                ORDER BY id LIMIT %s""",
-            [min_conf, *params])
-        return {"rules": await cur.fetchall()}
+        rules = await list_rules_data(conn, min_conf=min_conf, installation_id=installation_id,
+                                      repo_id=repo_id, status=status, flagged=flagged,
+                                      limit=limit)
+    return {"rules": rules}
 
 
 class SeedRule(_Strict):
@@ -410,6 +469,32 @@ class SeedRule(_Strict):
     rule_description: str = Field(min_length=1, max_length=280)
 
 
+async def seed_rule_in_db(conn, *, installation_id: int, repo_id: int | None,
+                           topic_category: str, rule_description: str) -> int:
+    from harness.agents.wiki.agent import rule_hash
+
+    h = rule_hash(rule_description)
+    cur = await conn.execute(
+        "SELECT id FROM agent_wiki_knowledge WHERE installation_id = %s"
+        " AND COALESCE(repo_id, 0) = COALESCE(%s, 0) AND rule_hash = %s AND status = 'active'",
+        (installation_id, repo_id, h))
+    existing = await cur.fetchone()
+    if existing:
+        await conn.execute(
+            "UPDATE agent_wiki_knowledge SET source_type = 'manual_doc',"
+            " confidence = GREATEST(confidence, 0.95), updated_at = now() WHERE id = %s",
+            (existing["id"],))
+        return existing["id"]
+    cur = await conn.execute(
+        "INSERT INTO agent_wiki_knowledge (installation_id, repo_id, source_type,"
+        " topic_category, rule_description, rule_hash, confidence, embedding_model)"
+        " VALUES (%s, %s, 'manual_doc', %s, %s, %s, 0.95, 'pending') RETURNING id",
+        (installation_id, repo_id, topic_category.lower(), rule_description, h))
+    rule_id = (await cur.fetchone())["id"]
+    await queue.enqueue(conn, installation_id=installation_id, kind="wiki_reembed", payload={})
+    return rule_id
+
+
 @router.post("/wiki/rules")
 async def seed_rule(request: Request, op: Op, body: SeedRule) -> dict:
     """Seed a rule from CONTRIBUTING.md, an ADR or a style guide (``manual_doc``, 0.95).
@@ -417,31 +502,10 @@ async def seed_rule(request: Request, op: Op, body: SeedRule) -> dict:
     The API does no model work: the rule is stored unembedded and a ``wiki_reembed``
     job embeds it. Until then it is not injected (the embedding-model filter).
     """
-    from harness.agents.wiki.agent import rule_hash
-
-    h = rule_hash(body.rule_description)
     async with _pool(request).connection() as conn, conn.transaction():
-        cur = await conn.execute(
-            "SELECT id FROM agent_wiki_knowledge WHERE installation_id = %s"
-            " AND COALESCE(repo_id, 0) = COALESCE(%s, 0) AND rule_hash = %s AND status = 'active'",
-            (body.installation_id, body.repo_id, h))
-        existing = await cur.fetchone()
-        if existing:
-            await conn.execute(
-                "UPDATE agent_wiki_knowledge SET source_type = 'manual_doc',"
-                " confidence = GREATEST(confidence, 0.95), updated_at = now() WHERE id = %s",
-                (existing["id"],))
-            rule_id = existing["id"]
-        else:
-            cur = await conn.execute(
-                "INSERT INTO agent_wiki_knowledge (installation_id, repo_id, source_type,"
-                " topic_category, rule_description, rule_hash, confidence, embedding_model)"
-                " VALUES (%s, %s, 'manual_doc', %s, %s, %s, 0.95, 'pending') RETURNING id",
-                (body.installation_id, body.repo_id, body.topic_category.lower(),
-                 body.rule_description, h))
-            rule_id = (await cur.fetchone())["id"]
-            await queue.enqueue(conn, installation_id=body.installation_id, kind="wiki_reembed",
-                                payload={})
+        rule_id = await seed_rule_in_db(
+            conn, installation_id=body.installation_id, repo_id=body.repo_id,
+            topic_category=body.topic_category, rule_description=body.rule_description)
     audit("wiki.seed", actor=op.actor, installation_id=body.installation_id,
           request_id=op.request_id, rule_id=rule_id)
     return {"rule_id": rule_id}
@@ -452,40 +516,55 @@ class RulePatch(_Strict):
     action: Literal["deprecate", "promote"]
 
 
-@router.patch("/wiki/rules/{rule_id}")
-async def patch_rule(request: Request, op: Op, rule_id: int, body: RulePatch) -> dict:
+async def patch_rule_in_db(conn, *, installation_id: int, rule_id: int,
+                            action: Literal["deprecate", "promote"]) -> None:
     from harness.agents.wiki.agent import promote_rule
 
-    async with _pool(request).connection() as conn, conn.transaction():
-        if body.action == "deprecate":
-            cur = await conn.execute(
-                "UPDATE agent_wiki_knowledge SET status = 'deprecated', status_reason = 'operator',"
-                " updated_at = now() WHERE id = %s AND installation_id = %s AND status = 'active'",
-                (rule_id, body.installation_id))
-            ok = cur.rowcount == 1
-        else:
-            ok = await promote_rule(conn, installation_id=body.installation_id, rule_id=rule_id)
+    if action == "deprecate":
+        cur = await conn.execute(
+            "UPDATE agent_wiki_knowledge SET status = 'deprecated', status_reason = 'operator',"
+            " updated_at = now() WHERE id = %s AND installation_id = %s AND status = 'active'",
+            (rule_id, installation_id))
+        ok = cur.rowcount == 1
+    else:
+        ok = await promote_rule(conn, installation_id=installation_id, rule_id=rule_id)
     if not ok:
         raise HTTPException(404, "no active rule with that id (repo-scoped, for promote)")
+
+
+@router.patch("/wiki/rules/{rule_id}")
+async def patch_rule(request: Request, op: Op, rule_id: int, body: RulePatch) -> dict:
+    async with _pool(request).connection() as conn, conn.transaction():
+        await patch_rule_in_db(conn, installation_id=body.installation_id, rule_id=rule_id,
+                               action=body.action)
     audit(f"wiki.{body.action}", actor=op.actor, installation_id=body.installation_id,
           request_id=op.request_id, rule_id=rule_id)
     return {"rule_id": rule_id, "action": body.action}
+
+
+async def wiki_candidates_data(conn, installation_id: int) -> dict:
+    from harness.agents.wiki.agent import promotion_candidates
+
+    cur = await conn.execute(
+        "SELECT c.id, c.repo_id, r.full_name AS repo_full_name, c.org_rule_id,"
+        " k.rule_description AS org_rule_description,"
+        " c.topic_category, c.rule_description, c.source_pr_number, c.created_at"
+        " FROM agent_wiki_candidates c"
+        " LEFT JOIN repositories r ON r.id = c.repo_id"
+        " LEFT JOIN agent_wiki_knowledge k ON k.id = c.org_rule_id"
+        " WHERE c.installation_id = %s AND c.status = 'open' ORDER BY c.id",
+        (installation_id,))
+    conflicts = await cur.fetchall()
+    promotions = await promotion_candidates(conn, installation_id)
+    return {"conflicts": conflicts, "promotions": promotions}
 
 
 @router.get("/wiki/candidates")
 async def wiki_candidates(request: Request, op: Op, installation_id: int) -> dict:
     """Conflict candidates (repo rules contradicting an org rule) and promotion candidates
     (equivalent repo rules in two or more repositories)."""
-    from harness.agents.wiki.agent import promotion_candidates
-
     async with _pool(request).connection() as conn:
-        cur = await conn.execute(
-            "SELECT id, repo_id, org_rule_id, topic_category, rule_description,"
-            " source_pr_number, created_at FROM agent_wiki_candidates"
-            " WHERE installation_id = %s AND status = 'open' ORDER BY id", (installation_id,))
-        conflicts = await cur.fetchall()
-        promotions = await promotion_candidates(conn, installation_id)
-    return {"conflicts": conflicts, "promotions": promotions}
+        return await wiki_candidates_data(conn, installation_id)
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +574,36 @@ async def wiki_candidates(request: Request, op: Op, installation_id: int) -> dic
 Verdict = Literal["valid", "invalid", "nit"]
 
 
+async def list_shadow_reviews_data(conn, *, installation_id: int, unlabeled: bool = False,
+                                   limit: int = 50) -> list[dict]:
+    cur = await conn.execute(
+        """
+        SELECT r.id AS review_id, r.head_sha, r.prompt_version, r.model, r.cost_usd,
+               r.created_at, r.findings, p.pr_number, p.title, repo.full_name AS repo,
+               COALESCE((SELECT jsonb_object_agg(l.finding_id, jsonb_build_object(
+                             'verdict', l.verdict, 'note', l.note,
+                             'labeled_by', l.labeled_by, 'labeled_at', l.labeled_at))
+                         FROM finding_labels l WHERE l.review_id = r.id), '{}') AS labels
+        FROM reviews r
+        JOIN pull_requests p ON p.id = r.pull_request_id
+        JOIN repositories repo ON repo.id = p.repo_id
+        WHERE r.installation_id = %s AND r.is_shadow
+          AND (NOT %s OR EXISTS (
+               SELECT 1 FROM jsonb_array_elements(r.findings) f
+               WHERE NOT EXISTS (SELECT 1 FROM finding_labels l WHERE l.review_id = r.id
+                                 AND l.finding_id = f->>'finding_id')))
+        ORDER BY r.id DESC LIMIT %s
+        """,
+        (installation_id, unlabeled, limit))
+    rows = await cur.fetchall()
+    out = []
+    for r in rows:
+        labels = r.pop("labels")
+        r["findings"] = [{**f, "label": labels.get(f["finding_id"])} for f in r["findings"]]
+        out.append(r)
+    return out
+
+
 @router.get("/reviews/shadow")
 async def list_shadow_reviews(request: Request, op: Op, installation_id: int,
                               unlabeled: bool = False,
@@ -502,31 +611,8 @@ async def list_shadow_reviews(request: Request, op: Op, installation_id: int,
     """Shadow reviews with their findings and any labels, newest first. With
     ``unlabeled``, only reviews that still have a finding without a label."""
     async with _pool(request).connection() as conn:
-        cur = await conn.execute(
-            """
-            SELECT r.id AS review_id, r.head_sha, r.prompt_version, r.model, r.cost_usd,
-                   r.created_at, r.findings, p.pr_number, p.title, repo.full_name AS repo,
-                   COALESCE((SELECT jsonb_object_agg(l.finding_id, jsonb_build_object(
-                                 'verdict', l.verdict, 'note', l.note,
-                                 'labeled_by', l.labeled_by, 'labeled_at', l.labeled_at))
-                             FROM finding_labels l WHERE l.review_id = r.id), '{}') AS labels
-            FROM reviews r
-            JOIN pull_requests p ON p.id = r.pull_request_id
-            JOIN repositories repo ON repo.id = p.repo_id
-            WHERE r.installation_id = %s AND r.is_shadow
-              AND (NOT %s OR EXISTS (
-                   SELECT 1 FROM jsonb_array_elements(r.findings) f
-                   WHERE NOT EXISTS (SELECT 1 FROM finding_labels l WHERE l.review_id = r.id
-                                     AND l.finding_id = f->>'finding_id')))
-            ORDER BY r.id DESC LIMIT %s
-            """,
-            (installation_id, unlabeled, limit))
-        rows = await cur.fetchall()
-    out = []
-    for r in rows:
-        labels = r.pop("labels")
-        r["findings"] = [{**f, "label": labels.get(f["finding_id"])} for f in r["findings"]]
-        out.append(r)
+        out = await list_shadow_reviews_data(conn, installation_id=installation_id,
+                                             unlabeled=unlabeled, limit=limit)
     return {"reviews": out}
 
 
@@ -536,29 +622,41 @@ class LabelRequest(_Strict):
     labeled_by: str | None = Field(None, min_length=1, max_length=100)
 
 
+async def label_finding_in_db(conn, *, review_id: int, finding_id: str, verdict: Verdict,
+                              note: str | None, labeled_by: str,
+                              installation_id: int | None = None) -> int:
+    clauses = ["id = %s", "findings @> %s"]
+    params: list = [review_id, Jsonb([{"finding_id": finding_id}])]
+    if installation_id is not None:
+        clauses.append("installation_id = %s")
+        params.append(installation_id)
+    cur = await conn.execute(
+        f"SELECT installation_id FROM reviews WHERE {' AND '.join(clauses)}", params)
+    rv = await cur.fetchone()
+    if rv is None:
+        raise HTTPException(404, "no such finding in that review")
+    await conn.execute(
+        """
+        INSERT INTO finding_labels (installation_id, review_id, finding_id, verdict, note,
+                                    labeled_by)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (review_id, finding_id) DO UPDATE
+          SET verdict = EXCLUDED.verdict, note = EXCLUDED.note,
+              labeled_by = EXCLUDED.labeled_by, labeled_at = now()
+        """,
+        (rv["installation_id"], review_id, finding_id, verdict, note, labeled_by))
+    return rv["installation_id"]
+
+
 @router.put("/reviews/{review_id}/findings/{finding_id}/label")
 async def label_finding(request: Request, op: Op, review_id: int, finding_id: str,
                         body: LabelRequest) -> dict:
     """Record (or change) an operator's verdict on one finding of a review."""
     async with _pool(request).connection() as conn, conn.transaction():
-        cur = await conn.execute(
-            "SELECT installation_id FROM reviews WHERE id = %s AND findings @> %s",
-            (review_id, Jsonb([{"finding_id": finding_id}])))
-        rv = await cur.fetchone()
-        if rv is None:
-            raise HTTPException(404, "no such finding in that review")
-        await conn.execute(
-            """
-            INSERT INTO finding_labels (installation_id, review_id, finding_id, verdict, note,
-                                        labeled_by)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            ON CONFLICT (review_id, finding_id) DO UPDATE
-              SET verdict = EXCLUDED.verdict, note = EXCLUDED.note,
-                  labeled_by = EXCLUDED.labeled_by, labeled_at = now()
-            """,
-            (rv["installation_id"], review_id, finding_id, body.verdict, body.note,
-             body.labeled_by or op.actor))
-    audit("review.label", actor=op.actor, installation_id=rv["installation_id"],
+        iid = await label_finding_in_db(
+            conn, review_id=review_id, finding_id=finding_id, verdict=body.verdict,
+            note=body.note, labeled_by=body.labeled_by or op.actor)
+    audit("review.label", actor=op.actor, installation_id=iid,
           request_id=op.request_id, review_id=review_id, finding_id=finding_id,
           verdict=body.verdict)
     return {"review_id": review_id, "finding_id": finding_id, "verdict": body.verdict}
@@ -568,46 +666,36 @@ def _ratio(num: int, den: int) -> float | None:
     return round(num / den, 4) if den else None
 
 
-@router.get("/reviews/shadow/report")
-async def shadow_report(request: Request, op: Op, installation_id: int) -> dict:
-    """Shadow-week summary per review config, and whether the tenant is ready to go live.
-
-    Precision is ``valid / labelled`` (nits count against it: they are noise on a PR).
-    Ready means the shadow reviews span ``shadow_min_days``, at least
-    ``shadow_min_labeled`` findings are labelled, and precision meets the target, for the
-    config the tenant currently resolves to (or every config, when none matches).
-    """
-    settings = request.app.state.settings
-    async with _pool(request).connection() as conn:
-        cur = await conn.execute("SELECT settings FROM installations WHERE id = %s",
-                                 (installation_id,))
-        inst = await cur.fetchone()
-        if inst is None:
-            raise HTTPException(404, "installation not found")
-        cur = await conn.execute(
-            """
-            SELECT r.prompt_version, r.model,
-                   count(DISTINCT r.id) AS reviews,
-                   count(DISTINCT r.pull_request_id) AS pull_requests,
-                   min(r.created_at) AS first_at, max(r.created_at) AS last_at,
-                   COALESCE(sum(r.cost_usd), 0) AS cost_usd,
-                   COALESCE(sum(jsonb_array_length(r.findings)), 0) AS findings
-            FROM reviews r WHERE r.installation_id = %s AND r.is_shadow
-            GROUP BY r.prompt_version, r.model ORDER BY max(r.created_at) DESC
-            """, (installation_id,))
-        configs = await cur.fetchall()
-        cur = await conn.execute(
-            """
-            SELECT r.prompt_version, r.model, l.verdict, f->>'category' AS category,
-                   count(*) AS n
-            FROM finding_labels l
-            JOIN reviews r ON r.id = l.review_id AND r.is_shadow
-            JOIN LATERAL jsonb_array_elements(r.findings) f
-                 ON f->>'finding_id' = l.finding_id
-            WHERE l.installation_id = %s
-            GROUP BY r.prompt_version, r.model, l.verdict, f->>'category'
-            """, (installation_id,))
-        labels = await cur.fetchall()
+async def compute_shadow_report(conn, settings, installation_id: int) -> dict:
+    cur = await conn.execute("SELECT settings FROM installations WHERE id = %s",
+                             (installation_id,))
+    inst = await cur.fetchone()
+    if inst is None:
+        raise HTTPException(404, "installation not found")
+    cur = await conn.execute(
+        """
+        SELECT r.prompt_version, r.model,
+               count(DISTINCT r.id) AS reviews,
+               count(DISTINCT r.pull_request_id) AS pull_requests,
+               min(r.created_at) AS first_at, max(r.created_at) AS last_at,
+               COALESCE(sum(r.cost_usd), 0) AS cost_usd,
+               COALESCE(sum(jsonb_array_length(r.findings)), 0) AS findings
+        FROM reviews r WHERE r.installation_id = %s AND r.is_shadow
+        GROUP BY r.prompt_version, r.model ORDER BY max(r.created_at) DESC
+        """, (installation_id,))
+    configs = await cur.fetchall()
+    cur = await conn.execute(
+        """
+        SELECT r.prompt_version, r.model, l.verdict, f->>'category' AS category,
+               count(*) AS n
+        FROM finding_labels l
+        JOIN reviews r ON r.id = l.review_id AND r.is_shadow
+        JOIN LATERAL jsonb_array_elements(r.findings) f
+             ON f->>'finding_id' = l.finding_id
+        WHERE l.installation_id = %s
+        GROUP BY r.prompt_version, r.model, l.verdict, f->>'category'
+        """, (installation_id,))
+    labels = await cur.fetchall()
 
     agent = tenant_settings.agent_settings(settings, inst["settings"] or {})
     out = []
@@ -653,6 +741,20 @@ async def shadow_report(request: Request, op: Op, installation_id: int) -> dict:
                         "precision": settings.shadow_precision_target},
             "ready": bool(current) and all(c["ready"] for c in current),
             "configs": out}
+
+
+@router.get("/reviews/shadow/report")
+async def shadow_report(request: Request, op: Op, installation_id: int) -> dict:
+    """Shadow-week summary per review config, and whether the tenant is ready to go live.
+
+    Precision is ``valid / labelled`` (nits count against it: they are noise on a PR).
+    Ready means the shadow reviews span ``shadow_min_days``, at least
+    ``shadow_min_labeled`` findings are labelled, and precision meets the target, for the
+    config the tenant currently resolves to (or every config, when none matches).
+    """
+    settings = request.app.state.settings
+    async with _pool(request).connection() as conn:
+        return await compute_shadow_report(conn, settings, installation_id)
 
 
 # ---------------------------------------------------------------------------

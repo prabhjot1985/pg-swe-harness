@@ -137,7 +137,8 @@ async def handle_review(ctx: JobContext) -> None:
             if repo_row is None or not repo_row["is_active"]:
                 await ctx.complete_in(conn)
                 return
-            agent = tenant_settings.agent_settings(ctx.settings, repo_row["settings"])
+            agent = tenant_settings.agent_settings(
+                ctx.settings, repo_row["settings"], repo_full_name=repo_row["full_name"])
 
             # 2. Spend check (§8.2).
             status = await spend.spend_status(conn, ctx.settings, iid)
