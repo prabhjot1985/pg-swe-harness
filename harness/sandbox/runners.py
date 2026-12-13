@@ -81,12 +81,15 @@ class Codex:
     adapter_version = "1"
 
     def command(self, req: RunnerRequest, *, resume: bool = False) -> list[str]:
+        if resume:
+            return ["codex", "exec", "resume", "--last", "--json", "--skip-git-repo-check",
+                    "--model", req.model, req.prompt]
         # Codex's own sandbox is set to full access: the outer sandbox is the boundary.
         return ["codex", "exec", "--json", "--skip-git-repo-check",
                 "--sandbox", "danger-full-access", "--model", req.model, req.prompt]
 
     def env(self, req: RunnerRequest) -> dict[str, str]:
-        env = {"OPENAI_API_KEY": req.run_token}
+        env = {"OPENAI_API_KEY": req.run_token, "CODEX_API_KEY": req.run_token}
         if req.gateway_url:
             env["OPENAI_BASE_URL"] = f"{req.gateway_url.rstrip('/')}/openai/v1"
         return env

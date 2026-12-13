@@ -1,6 +1,6 @@
 # Running pg-swe-harness Locally
 
-How to run the full stack locally with Docker Compose, switch between Google Gemini (`gemini-4-neon`) and Anthropic (`claude-*`), onboard a repository without a UI, run tests/evals, and troubleshoot common setup issues.
+How to run the full stack locally with Docker Compose, switch between Google Gemini (`gemini-4-neon`), OpenAI Codex (`gpt-5.3-codex`), and Anthropic (`claude-*`), onboard a repository without a UI, run tests/evals, and troubleshoot common setup issues.
 
 ## Prerequisites
 
@@ -8,7 +8,7 @@ How to run the full stack locally with Docker Compose, switch between Google Gem
 - **GNU `make`** and **`curl`**
 - **Python 3.12+** (only needed for native runs, `make doctor`, `pytest`, and `harness eval`)
 - A **GitHub App** (registered once by the operator) and an **HTTPS webhook forwarder** (`smee.io`, `cloudflared`, or `ngrok`)
-- An LLM key: either **`GEMINI_API_KEY`** (covers chat, tasks, and 1536-dim embeddings with one key) or **`ANTHROPIC_API_KEY`** + an OpenAI-compatible embeddings key
+- An LLM key: **`GEMINI_API_KEY`** (covers chat, tasks, and 1536-dim embeddings with one key), **`OPENAI_API_KEY`** (covers Codex chat, tasks, and 1536-dim embeddings with one key), or **`ANTHROPIC_API_KEY`** + an OpenAI-compatible embeddings key
 
 ## Full stack: `make up`
 
@@ -30,14 +30,17 @@ HARNESS_REVIEW_MODE=shadow        # or 'live' once ready
 HARNESS_TASK_ENABLED=true         # required for issue -> PR tasks
 HARNESS_SPEND_DEFAULT_CEILING_USD=10
 
-# Provider choice: 'gemini' or 'anthropic'
+# Provider choice: 'gemini', 'openai', or 'anthropic'
 HARNESS_LLM_PROVIDER=gemini
 GEMINI_API_KEY=<your-gemini-key>
-# Optional overrides (e.g. Gemini 4 Neon / Hydrogen):
+# Optional overrides (e.g. Gemini 4 Neon / Hydrogen, or OpenAI Codex):
 HARNESS_AGENT_RUNNER=gemini
 HARNESS_AGENT_MODEL=gemini-4-neon
 HARNESS_REVIEW_MODEL=gemini-4-neon
 HARNESS_SUMMARY_MODEL=gemini-4-hydrogen
+# Or for OpenAI Codex:
+# HARNESS_LLM_PROVIDER=openai
+# OPENAI_API_KEY=<your-openai-key>
 
 # Match group id of /var/run/docker.sock inside the container
 # (Docker Desktop / OrbStack is often 0 or 991; check with: stat -c %g /var/run/docker.sock)

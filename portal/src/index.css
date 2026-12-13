@@ -1,13 +1,116 @@
 @import "tailwindcss";
 
 @layer base {
-  html {
-    color-scheme: dark;
-  }
   body {
     font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    transition: background-color 150ms ease, color 150ms ease;
   }
   code, pre, .font-mono {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
+}
+
+html[data-theme="obsidian"] {
+  color-scheme: dark;
+}
+
+html[data-theme="daylight"] {
+  color-scheme: light;
+  --color-zinc-950: #f8fafc;
+  --color-zinc-900: #ffffff;
+  --color-zinc-800: #e2e8f0;
+  --color-zinc-700: #cbd5e1;
+  --color-zinc-600: #94a3b8;
+  --color-zinc-500: #64748b;
+  --color-zinc-400: #475569;
+  --color-zinc-300: #334155;
+  --color-zinc-200: #1e293b;
+  --color-zinc-100: #0f172a;
+  --color-emerald-200: #064e3b;
+  --color-emerald-300: #065f46;
+  --color-emerald-400: #047857;
+  --color-emerald-500: #10b981;
+  --color-emerald-600: #059669;
+  --color-sky-300: #0369a1;
+  --color-sky-400: #0284c7;
+  --color-sky-500: #0ea5e9;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-amber-500: #f59e0b;
+  --color-rose-200: #881337;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+  --color-rose-500: #f43f5e;
+  --color-indigo-400: #4f46e5;
+}
+
+html[data-theme="midnight"] {
+  color-scheme: dark;
+  --color-zinc-950: #070b14;
+  --color-zinc-900: #0f172a;
+  --color-zinc-800: #1e293b;
+  --color-zinc-700: #334155;
+  --color-zinc-600: #475569;
+  --color-zinc-500: #64748b;
+  --color-zinc-400: #94a3b8;
+  --color-zinc-300: #cbd5e1;
+  --color-zinc-200: #e2e8f0;
+  --color-zinc-100: #f1f5f9;
+  --color-emerald-200: #99f6e4;
+  --color-emerald-300: #5eead4;
+  --color-emerald-400: #2dd4bf;
+  --color-emerald-500: #14b8a6;
+  --color-emerald-600: #0d9488;
+}
+
+html[data-theme="nord"] {
+  color-scheme: dark;
+  --color-zinc-950: #242933;
+  --color-zinc-900: #2e3440;
+  --color-zinc-800: #3b4252;
+  --color-zinc-700: #4c566a;
+  --color-zinc-600: #616e88;
+  --color-zinc-500: #7b88a1;
+  --color-zinc-400: #9aa7bd;
+  --color-zinc-300: #d8dee9;
+  --color-zinc-200: #e5e9f0;
+  --color-zinc-100: #eceff4;
+  --color-emerald-200: #cce7e8;
+  --color-emerald-300: #8fbcbb;
+  --color-emerald-400: #88c0d0;
+  --color-emerald-500: #5e9ea0;
+  --color-emerald-600: #4c8285;
+  --color-sky-300: #88c0d0;
+  --color-sky-400: #81a1c1;
+  --color-sky-500: #5e81ac;
+  --color-amber-300: #ebcb8b;
+  --color-amber-400: #e5be73;
+  --color-amber-500: #d0a85c;
+  --color-rose-200: #e6b8bd;
+  --color-rose-300: #d48990;
+  --color-rose-400: #bf616a;
+  --color-rose-500: #b05059;
+  --color-indigo-400: #b48ead;
+}
+
+html[data-theme="sunset"] {
+  color-scheme: dark;
+  --color-zinc-950: #12100e;
+  --color-zinc-900: #1c1917;
+  --color-zinc-800: #292524;
+  --color-zinc-700: #44403c;
+  --color-zinc-600: #57534e;
+  --color-zinc-500: #78716c;
+  --color-zinc-400: #a8a29e;
+  --color-zinc-300: #d6d3d1;
+  --color-zinc-200: #e7e5e4;
+  --color-zinc-100: #fafaf9;
+  --color-emerald-200: #a7f3d0;
+  --color-emerald-300: #6ee7b7;
+  --color-emerald-400: #34d399;
+  --color-emerald-500: #10b981;
+  --color-emerald-600: #059669;
+  --color-amber-300: #fcd34d;
+  --color-amber-400: #fbbf24;
+  --color-amber-500: #f59e0b;
 }

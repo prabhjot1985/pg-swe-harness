@@ -27,6 +27,9 @@ log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/task-runs")
 JSON_OVERHEAD = 256 * 1024
+_EVENT_KINDS = frozenset({
+    "status", "step", "heartbeat", "log", "usage", "verification", "guardrails", "error",
+})
 
 
 async def _auth(conn, request: Request, run_id: int, *, lock: bool = True) -> dict:
@@ -69,11 +72,12 @@ async def started(request: Request, run_id: int) -> dict:
         _require_active(run)
         if run["status"] == "starting":
             await conn.execute(
-                "UPDATE task_runs SET status = 'running', current_phase = 'running',"
+                "UPDATE task_runs SET status = 'running', current_phase = 'starting',"
                 " started_at = now(), last_heartbeat_at = now() WHERE id = %s", (run_id,))
             await _append_event(
                 conn, installation_id=run["installation_id"], task_id=run["task_id"],
-                run_id=run_id, kind="status", phase="running", message="Sandbox started",
+                run_id=run_id, kind="status", phase="starting",
+                message="Sandbox container started",
             )
     return run["run_spec"]
 
@@ -84,6 +88,7 @@ async def heartbeat(request: Request, run_id: int) -> dict:
     phase: str | None = None
     message: str | None = None
     log_tail: str | None = None
+    events: list[dict] = []
     if raw:
         try:
             body = json.loads(raw)
@@ -96,6 +101,29 @@ async def heartbeat(request: Request, run_id: int) -> dict:
                 message = body["message"].strip()[:500]
             if isinstance(body.get("log_tail"), str) and body["log_tail"]:
                 log_tail = body["log_tail"][-8000:]
+            if isinstance(body.get("events"), list):
+                for item in body["events"][:50]:
+                    if not isinstance(item, dict):
+                        continue
+                    msg = item.get("message")
+                    if not isinstance(msg, str) or not msg.strip():
+                        continue
+                    ev_kind = item.get("kind")
+                    ev_phase = item.get("phase")
+                    ev_meta = item.get("meta")
+                    ev_kind_raw = ev_kind.strip()[:20] if isinstance(ev_kind, str) else ""
+                    events.append({
+                        "kind": ev_kind_raw if ev_kind_raw in _EVENT_KINDS else "step",
+                        "phase": ev_phase.strip()[:40]
+                        if isinstance(ev_phase, str) and ev_phase.strip() else phase,
+                        "message": msg.strip()[:500],
+                        "meta": ev_meta if isinstance(ev_meta, dict) else None,
+                    })
+    effective_phase = phase
+    if events and (effective_phase is None or effective_phase == "running"):
+        if events[-1]["phase"]:
+            effective_phase = events[-1]["phase"]
+
     async with request.app.state.pool.connection() as conn, conn.transaction():
         run = await _auth(conn, request, run_id)
         _require_active(run)
@@ -103,21 +131,34 @@ async def heartbeat(request: Request, run_id: int) -> dict:
             "UPDATE task_runs SET last_heartbeat_at = now(),"
             " current_phase = COALESCE(%s, current_phase),"
             " last_log_tail = COALESCE(%s, last_log_tail) WHERE id = %s",
-            (phase, log_tail, run_id),
+            (effective_phase, log_tail, run_id),
         )
-        if phase is not None or message is not None:
+        if events or phase is not None or message is not None:
             cur = await conn.execute(
                 "SELECT phase, message FROM task_run_events"
                 " WHERE run_id = %s ORDER BY id DESC LIMIT 1",
                 (run_id,),
             )
             last = await cur.fetchone()
-            msg_text = message or f"Phase: {phase}"
-            if last is None or last["phase"] != phase or last["message"] != msg_text:
-                await _append_event(
-                    conn, installation_id=run["installation_id"], task_id=run["task_id"],
-                    run_id=run_id, kind="step", phase=phase, message=msg_text,
-                )
+            last_pair = (last["phase"], last["message"]) if last is not None else None
+            if events:
+                for ev in events:
+                    pair = (ev["phase"], ev["message"])
+                    if pair == last_pair:
+                        continue
+                    await _append_event(
+                        conn, installation_id=run["installation_id"], task_id=run["task_id"],
+                        run_id=run_id, kind=ev["kind"], phase=ev["phase"],
+                        message=ev["message"], meta=ev["meta"],
+                    )
+                    last_pair = pair
+            else:
+                msg_text = message or f"Phase: {phase}"
+                if (phase, msg_text) != last_pair:
+                    await _append_event(
+                        conn, installation_id=run["installation_id"], task_id=run["task_id"],
+                        run_id=run_id, kind="step", phase=phase, message=msg_text,
+                    )
     return {"status": run["status"]}
 
 

@@ -10,6 +10,7 @@ import {
 } from "../api/client";
 import { EmptyState } from "../components/EmptyState";
 import { StatusBadge } from "../components/StatusBadge";
+import { ThemeSwitcher } from "../components/ThemeSwitcher";
 import { useAuth } from "../context/AuthContext";
 
 export function OnboardingPage() {
@@ -266,6 +267,17 @@ export function OnboardingPage() {
           {error}
         </div>
       )}
+
+      {/* Appearance & Theme */}
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
+        <div className="mb-3">
+          <h2 className="text-sm font-semibold text-zinc-100">Appearance & Theme</h2>
+          <p className="text-xs text-zinc-400">
+            Choose a portal color theme (saved locally in this browser)
+          </p>
+        </div>
+        <ThemeSwitcher variant="grid" />
+      </div>
 
       {!selectedId || !overview ? (
         <EmptyState

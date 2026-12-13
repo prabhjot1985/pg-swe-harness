@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { StatusBadge } from "./StatusBadge";
+import { ThemeSwitcher } from "./ThemeSwitcher";
 
 export function Layout({ children }: { children: React.ReactNode }) {
   const { me, installations, selectedId, setSelectedId, refreshInstallations, logout } =
@@ -118,7 +119,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
           ))}
         </nav>
 
-        <div className="border-t border-zinc-800 p-4">
+        <div className="space-y-3 border-t border-zinc-800 p-4">
+          <ThemeSwitcher placement="up" />
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="truncate text-xs font-medium text-zinc-200">

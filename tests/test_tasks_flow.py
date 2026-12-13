@@ -207,6 +207,10 @@ async def test_issue_to_draft_pr(client, conn, world, tmp_path, settings):
     task = (await rows(conn, "SELECT * FROM tasks"))[0]
     run = (await rows(conn, "SELECT * FROM task_runs"))[0]
     assert run["status"] == "succeeded", run["failure_reason"]
+    events = await rows(conn, "SELECT kind, phase, message FROM task_run_events ORDER BY id")
+    phases = [e["phase"] for e in events]
+    assert "starting" in phases and "guardrails" in phases and "publishing" in phases
+    assert phases[-1] == "done" and "Submitted PR #" in events[-1]["message"]
     assert task["status"] == "awaiting_review" and task["iterations"] == 1
     pushed = world["remote"].git("rev-parse", f"refs/heads/{task['branch']}")
     assert pushed == run["result"]["pushed_sha"] and pushed != head  # strip commit added

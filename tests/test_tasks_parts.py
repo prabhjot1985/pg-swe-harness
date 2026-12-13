@@ -20,7 +20,7 @@ from harness import tenant_settings
 from harness.config import Settings
 from harness.evals import tasks as task_evals
 from harness.gateway import egress
-from harness.gateway.app import create_gateway
+from harness.gateway.app import _collect_usage, create_gateway, usage_openai
 from harness.jobs.queue import merge_task_start
 from harness.sandbox import entrypoint
 from harness.sandbox.runners import ClaudeCode, Codex, Gemini
@@ -178,7 +178,16 @@ def test_runner_parsing(tmp_path):
                          "prompt": "fix", "model": "gemini-2.5-pro", "max_turns": 10,
                          "remaining_s": 60})()
     assert ClaudeCode().env(req)["ANTHROPIC_BASE_URL"] == "http://gw:8090/anthropic"
-    assert Codex().env(req)["OPENAI_BASE_URL"] == "http://gw:8090/openai/v1"
+    codex = Codex()
+    codex_env = codex.env(req)
+    assert codex_env["OPENAI_BASE_URL"] == "http://gw:8090/openai/v1"
+    assert codex_env["OPENAI_API_KEY"] == "tok"
+    assert codex_env["CODEX_API_KEY"] == "tok"
+    codex_cmd = codex.command(req)
+    assert codex_cmd[:2] == ["codex", "exec"] and "--sandbox" in codex_cmd
+    codex_resume = codex.command(req, resume=True)
+    assert codex_resume[:4] == ["codex", "exec", "resume", "--last"]
+    assert "--sandbox" not in codex_resume and "--model" in codex_resume
     g = Gemini()
     assert g.env(req)["GEMINI_API_KEY"] == "tok"
     assert g.env(req)["GOOGLE_GEMINI_BASE_URL"] == "http://gw:8090/gemini"
@@ -194,6 +203,109 @@ def test_runner_parsing(tmp_path):
     r = g.parse_result(t, 0)
     assert (r.exit_reason, r.summary, r.usage) == ("completed", "Fixed bug.",
                                                    {"input": 11, "output": 4})
+
+
+def test_entrypoint_live_progress_drains_gemini_claude_codex(tmp_path):
+    import threading
+
+    t = tmp_path / "transcript.jsonl"
+    err = tmp_path / "runner.log"
+    err.write_text("")
+    lock = threading.Lock()
+    progress = {
+        "phase": "planning",
+        "message": "Starting",
+        "transcript": t,
+        "errlog": err,
+        "transcript_offset": 0,
+        "transcript_line_buf": "",
+        "assistant_buf": "",
+        "work_phase": "planning",
+    }
+
+    # Gemini streaming delta chunks + tool calls across planning -> implementing -> verifying
+    t.write_text("\n".join([
+        json.dumps({"type": "init", "model": "gemini-4-neon"}),
+        json.dumps({"type": "message", "role": "assistant",
+                    "content": "Inspecting ", "delta": True}),
+        json.dumps({"type": "message", "role": "assistant", "content": "README", "delta": True}),
+        json.dumps({"type": "tool_use", "tool_name": "read_file",
+                    "parameters": {"file_path": "README.md"}}),
+        json.dumps({"type": "tool_use", "tool_name": "replace",
+                    "parameters": {"file_path": "README.md"}}),
+        json.dumps({"type": "tool_use", "tool_name": "run_shell_command",
+                    "parameters": {"command": "cargo test"}}),
+    ]) + "\n")
+    body = entrypoint._collect_live_progress(progress, lock, lambda s: s)
+    assert body["phase"] == "verifying"
+    msgs = [(e["kind"], e["phase"], e["message"]) for e in body["events"]]
+    assert ("status", "planning", "Agent initialized (gemini-4-neon)") in msgs
+    assert ("step", "planning", "Inspecting README") in msgs
+    assert ("step", "planning", "Read: README.md") in msgs
+    assert ("step", "implementing", "Edit: README.md") in msgs
+    assert ("step", "verifying", "Run: cargo test") in msgs
+
+    # Second drain with no new lines yields no duplicate events.
+    body2 = entrypoint._collect_live_progress(progress, lock, lambda s: s)
+    assert "events" not in body2
+
+    # Claude Code & Codex formats
+    t2 = tmp_path / "t2.jsonl"
+    t2.write_text("\n".join([
+        json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "Checking code"},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "src/lib.rs"}},
+            {"type": "tool_use", "name": "Edit", "input": {"file_path": "src/lib.rs"}},
+        ]}}),
+        json.dumps({"type": "item.started", "item": {
+            "type": "command_execution", "command": "pytest -q"}}),
+        json.dumps({"type": "item.completed", "item": {
+            "type": "file_change", "changes": [{"path": "docs/guide.md"}]}}),
+    ]) + "\n")
+    p2 = {
+        "phase": "planning", "message": "", "transcript": t2, "errlog": err,
+        "transcript_offset": 0, "transcript_line_buf": "", "assistant_buf": "",
+        "work_phase": "planning",
+    }
+    b2 = entrypoint._collect_live_progress(p2, lock, lambda s: s, flush_assistant=True)
+    msgs2 = [(e["phase"], e["message"]) for e in b2["events"]]
+    assert ("planning", "Read: src/lib.rs") in msgs2
+    assert ("implementing", "Edit: src/lib.rs") in msgs2
+    assert ("verifying", "Run: pytest -q") in msgs2
+    assert ("implementing", "Edit: docs/guide.md") in msgs2
+
+
+async def test_workspace_unbundles_with_file_protocol_disabled(tmp_path):
+    from harness.agents.code.workspace import Workspace
+
+    repo = LocalRepo(tmp_path / "origin")
+    base = repo.commit({"a.txt": "one\n"}, "base")
+    base_bundle = tmp_path / "base.bundle"
+    repo.git("bundle", "create", "-q", str(base_bundle), "main")
+    repo.git("checkout", "-q", "-b", "agent/1-fix", base)
+    head = repo.commit({"a.txt": "two\n"}, "fix")
+    bundle_path = tmp_path / "run.bundle"
+    repo.git("bundle", "create", "-q", str(bundle_path), "agent/1-fix", f"^{base}")
+
+    # Production workspaces disable file:// transport (allow_local=False); unbundle works anyway.
+    ws = await Workspace.open(remote_url="https://github.com/acme/repo.git", token=None,
+                              quota_bytes=10 << 20, allow_local=False)
+    try:
+        # Seed base commit directly into the bare object store (simulating fetch of base_sha).
+        await ws.git("bundle", "unbundle", str(base_bundle))
+
+        await ws.git("bundle", "verify", "-q", str(bundle_path))
+        out = (await ws.git("bundle", "unbundle", str(bundle_path))).decode()
+        sha = next(
+            parts[0] for line in out.splitlines()
+            if len(parts := line.split()) >= 2 and parts[1] == "refs/heads/agent/1-fix"
+        )
+        assert sha == head
+        await ws.git("update-ref", "refs/harness/run", sha)
+        assert await ws.rev_parse("refs/harness/run") == head
+        assert await ws.read(head, "a.txt") == b"two\n"
+    finally:
+        ws.close()
 
 
 def test_strip_instructions_gemini_md(monkeypatch):
@@ -470,14 +582,68 @@ async def test_gateway_meters_caps_and_stops(settings, pool, conn):
     assert reason["failure_reason"] == "budget_exceeded"
 
 
+def test_gateway_openai_usage_helpers():
+    usage_done: dict = {}
+    _collect_usage("openai", {
+        "type": "response.completed",
+        "response": {
+            "model": "gpt-5.3-codex-2026-01-15",
+            "usage": {
+                "input_tokens": 120,
+                "input_tokens_details": {"cached_tokens": 80},
+                "output_tokens": 30,
+                "output_tokens_details": {"reasoning_tokens": 12},
+            },
+        },
+    }, usage_done)
+    assert usage_done["_model"] == "gpt-5.3-codex-2026-01-15"
+    parsed_done = usage_openai({k: v for k, v in usage_done.items() if k != "_model"})
+    assert (parsed_done.input_tokens, parsed_done.cached_input_tokens,
+            parsed_done.output_tokens, parsed_done.thinking_tokens) == (120, 80, 30, 12)
+
+    usage_inc: dict = {}
+    _collect_usage("openai", {
+        "type": "response.incomplete",
+        "response": {
+            "model": "gpt-5.1-codex-mini",
+            "usage": {"input_tokens": 50, "output_tokens": 10},
+        },
+    }, usage_inc)
+    assert usage_inc["_model"] == "gpt-5.1-codex-mini"
+    parsed_inc = usage_openai({k: v for k, v in usage_inc.items() if k != "_model"})
+    assert (parsed_inc.input_tokens, parsed_inc.output_tokens) == (50, 10)
+
+
 @pytest.mark.parametrize("path", ["/openai/v1/responses", "/openai/v1/chat/completions"])
 async def test_gateway_openai(settings, pool, conn, path):
+    from harness.config import ModelPrice
+
+    settings.pricing["gpt-5.3-codex"] = ModelPrice(
+        input=Decimal("1.75"), cached_input=Decimal("0.175"), output=Decimal("14.00"))
     os.environ.setdefault("OPENAI_API_KEY", "real-openai")
     await _make_run(conn, "tok2")
     seen = []
 
     def upstream(req: httpx.Request) -> httpx.Response:
-        seen.append((req.headers.get("authorization"), json.loads(req.content)))
+        if req.method == "GET" and req.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "gpt-5.3-codex"}]})
+        body = json.loads(req.content)
+        seen.append((req.headers.get("authorization"), body))
+        if body.get("stream") and "responses" in path:
+            events = [
+                {"type": "response.completed", "response": {
+                    "model": "gpt-5.3-codex-2026-01-15",
+                    "usage": {
+                        "input_tokens": 20,
+                        "input_tokens_details": {"cached_tokens": 10},
+                        "output_tokens": 5,
+                        "output_tokens_details": {"reasoning_tokens": 2},
+                    },
+                }},
+            ]
+            sse = "".join(f"data: {json.dumps(e)}\n\n" for e in events)
+            return httpx.Response(200, content=sse.encode(),
+                                  headers={"content-type": "text/event-stream"})
         usage = {"input_tokens": 10, "output_tokens": 2,
                  "input_tokens_details": {"cached_tokens": 4}} if "responses" in path else {
             "prompt_tokens": 10, "completion_tokens": 2,
@@ -490,12 +656,23 @@ async def test_gateway_openai(settings, pool, conn, path):
                                  base_url="http://gw") as c:
         r = await c.post(path, headers={"Authorization": "Bearer tok2"},
                          json={"model": "m", "max_tokens": 50})
-    assert r.status_code == 200
+        assert r.status_code == 200
+        models_resp = await c.get("/openai/v1/models", headers={"Authorization": "Bearer tok2"})
+        assert models_resp.status_code == 200
+        assert models_resp.json()["data"][0]["id"] == "gpt-5.3-codex"
+        if "responses" in path:
+            stream_resp = await c.post(
+                path, headers={"Authorization": "Bearer tok2"},
+                json={"model": "gpt-5.3-codex", "max_output_tokens": 50, "stream": True})
+            assert stream_resp.status_code == 200
     auth, body = seen[0]
     assert auth == f"Bearer {os.environ['OPENAI_API_KEY']}"
     assert "max_tokens" not in body or path.endswith("responses")
-    usage = (await (await conn.execute("SELECT token_usage FROM task_runs")).fetchall())[0]
-    assert usage["token_usage"]["cached_input"] == 4
+    row = (await (await conn.execute(
+        "SELECT token_usage, thinking_tokens FROM task_runs")).fetchall())[0]
+    assert row["token_usage"]["cached_input"] == (14 if "responses" in path else 4)
+    if "responses" in path:
+        assert row["thinking_tokens"] == 2
 
 
 async def test_gateway_gemini(settings, pool, conn):

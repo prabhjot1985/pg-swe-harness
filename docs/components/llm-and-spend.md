@@ -8,7 +8,7 @@ Provider-agnostic chat/embedding wrappers ([harness/llm.py](../../harness/llm.py
 Agent / Eval ──► Metered(settings, chat_model, embedder, pool, installation_id)
                    ├── chat(ChatRequest):
                    │     1. spend.price_for(settings, req.model)  (fail-closed if unpriced)
-                   │     2. RoutingChat -> AnthropicChat or GeminiChat
+                   │     2. RoutingChat -> AnthropicChat, GeminiChat, or OpenAIChat
                    │     3. spend.record_usage() -> installation_usage_monthly
                    └── embed(texts):
                          1. spend.price_for(settings, embedder.model)
@@ -18,8 +18,9 @@ Agent / Eval ──► Metered(settings, chat_model, embedder, pool, installatio
 
 - **`AnthropicChat`:** Sends `system_blocks` with ephemeral `cache_control` breakpoints, structured JSON schema `output_config`, `effort`, and optional server-side refusal fallback (`_FALLBACK_BETA`).
 - **`GeminiChat`:** Calls `POST /v1beta/models/{model}:generateContent` with `x-goog-api-key`, `systemInstruction`, `responseJsonSchema`, skips `"thought": true` parts before `json.loads`, and accounts for `promptTokenCount`, `cachedContentTokenCount`, and `candidatesTokenCount + thoughtsTokenCount`.
+- **`OpenAIChat`:** Calls the OpenAI Responses API (`POST /v1/responses`) with `Authorization: Bearer`, `instructions`, `reasoning.effort`, and `text.format` (`json_schema`, `strict: true`) for Codex models (`gpt-5.3-codex`, `gpt-5.2-codex`, `gpt-5.1-codex`, `gpt-5.1-codex-max`, `gpt-5.1-codex-mini`, `gpt-5-codex`, `codex-mini-latest`), accounting for `input_tokens`, `cached_tokens`, `output_tokens`, and `reasoning_tokens`.
 - **`GeminiEmbedder`:** Calls `:batchEmbedContents` in chunks of `100` with `outputDimensionality = settings.embedding_dimension` (`1536`) so `gemini-embedding-001` shares the exact `vector(1536)` schema used by OpenAI embeddings.
-- **`RoutingChat`:** Lazily instantiates Anthropic or Gemini backends per call based on `gemini*` / `claude*` model prefix or `settings.llm_provider`.
+- **`RoutingChat`:** Lazily instantiates Anthropic, Gemini, or OpenAI backends per call based on `gemini*` / `claude*` / `gpt-*` / `*codex*` / `o1*` / `o3*` / `o4*` model prefix or `settings.llm_provider`.
 
 ## Spend ledger & ceilings (`harness/spend.py`)
 
@@ -33,6 +34,6 @@ Agent / Eval ──► Metered(settings, chat_model, embedder, pool, installatio
 
 - **`Settings` (`HARNESS_*`):**
   - `_drop_blank_overrides` ignores empty strings (`""`) passed by Docker Compose `${VAR:-}`.
-  - `_apply_provider_defaults` switches unset `review_model`, `summary_model`, `agent_runner`, `agent_model`, and `embedding_model` to Gemini defaults when `HARNESS_LLM_PROVIDER=gemini`, while preserving explicit overrides (such as `gemini-4-neon` / `gemini-4-hydrogen`).
+  - `_apply_provider_defaults` switches unset `review_model`, `summary_model`, `agent_runner`, `agent_model`, and `embedding_model` to Gemini or OpenAI Codex defaults when `HARNESS_LLM_PROVIDER` is `gemini` or `openai`, while preserving explicit overrides (such as `gemini-4-neon` / `gemini-4-hydrogen` or `gpt-5.1-codex-max`).
 - **`tenant_settings.py`:** Resolves `AgentSettings` and `TaskSettings`, capping tenant-supplied budgets, token limits, file/line limits, and sandbox sizes so overrides can only tighten deployment defaults.
 - **`harness` CLI (`cli.py`):** Exposes `migrate`, `api`, `worker`, `gateway`, `egress-proxy`, `doctor github`, and `eval {run,gate,promote,tasks,mine}`.

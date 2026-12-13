@@ -1,4 +1,4 @@
-"""Model access for the agents: chat (Claude) and embeddings, metered call by call.
+"""Model access for the agents: chat (Claude, Gemini, OpenAI/Codex) and embeddings.
 
 Every call is priced before it is made (an unpriced model is never called) and
 its usage is written to the monthly ledger as soon as it completes (spec.md §8.1).
@@ -128,7 +128,11 @@ _GEMINI_BATCH_LIMIT = 100
 
 def _read_key(path: str | None, env: str) -> str:
     if path:
-        return Path(path).read_text().strip()
+        p = Path(path)
+        if p.is_file():
+            val = p.read_text().strip()
+            if val:
+                return val
     return os.environ.get(env, "")
 
 
@@ -212,6 +216,95 @@ class GeminiChat:
         return ChatResult(data=data, usage=usage, model=served_by)
 
 
+_OPENAI_REASONING_EFFORT = frozenset({"low", "medium", "high"})
+
+
+class OpenAIChat:
+    """OpenAI chat backend via the Responses API (required for Codex models)."""
+
+    def __init__(self, *, api_key: str,
+                 api_url: str = "https://api.openai.com/v1",
+                 client: httpx.AsyncClient | None = None):
+        self._key = api_key
+        self._url = api_url.rstrip("/")
+        self._client = client or httpx.AsyncClient(timeout=120)
+
+    async def complete(self, req: ChatRequest) -> ChatResult:
+        if not self._key:
+            raise LLMError("OPENAI_API_KEY is not configured")
+        effort = req.effort if req.effort in _OPENAI_REASONING_EFFORT else "medium"
+        payload: dict[str, Any] = {
+            "model": req.model,
+            "input": req.user,
+            "max_output_tokens": req.max_tokens,
+            "reasoning": {"effort": effort},
+        }
+        instructions = "\n\n".join(block for block in req.system_blocks if block)
+        if instructions:
+            payload["instructions"] = instructions
+        if req.schema:
+            payload["text"] = {
+                "format": {
+                    "type": "json_schema",
+                    "name": "harness_output",
+                    "strict": True,
+                    "schema": req.schema,
+                }
+            }
+
+        resp = await self._client.post(
+            f"{self._url}/responses",
+            headers={"Authorization": f"Bearer {self._key}"},
+            json=payload,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+
+        status = body.get("status")
+        if status == "failed":
+            raise LLMError(f"model request failed: {body.get('error')}")
+        if status == "incomplete":
+            reason = (body.get("incomplete_details") or {}).get("reason")
+            if reason == "max_output_tokens":
+                raise LLMError("model output truncated at max_tokens")
+            if reason == "content_filter":
+                raise LLMError("model refused the request")
+            raise LLMError(f"model response incomplete: {reason}")
+
+        chunks: list[str] = []
+        for item in body.get("output") or []:
+            if item.get("type") != "message":
+                continue
+            for part in item.get("content") or []:
+                ptype = part.get("type")
+                if ptype == "refusal":
+                    raise LLMError("model refused the request")
+                if ptype == "output_text":
+                    chunks.append(part.get("text", ""))
+        text = "".join(chunks)
+        if not text and isinstance(body.get("output_text"), str):
+            text = body["output_text"]
+
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise LLMError(f"model returned invalid JSON: {exc}") from None
+
+        u = body.get("usage") or {}
+        inp = int(u.get("input_tokens") or 0)
+        cached = int((u.get("input_tokens_details") or {}).get("cached_tokens") or 0)
+        out = int(u.get("output_tokens") or 0)
+        thinking = int((u.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)
+        usage = Usage(
+            input_tokens=inp,
+            cached_input_tokens=cached,
+            output_tokens=out,
+            thinking_tokens=thinking,
+        )
+        served_by = body.get("model") or req.model
+        return ChatResult(data=data, usage=usage, model=served_by)
+
+
 # ---------------------------------------------------------------------------
 # Embeddings (OpenAI-compatible /v1/embeddings and Gemini batchEmbedContents)
 # ---------------------------------------------------------------------------
@@ -289,13 +382,19 @@ class GeminiEmbedder:
 
 
 class RoutingChat:
-    """Route chat calls to Anthropic or Gemini based on model prefix or default provider."""
+    """Route chat calls to Anthropic, Gemini, or OpenAI based on model prefix or default."""
 
     def __init__(self, *, default_provider: str,
                  anthropic_factory: Callable[[], ChatModel],
-                 gemini_factory: Callable[[], ChatModel]):
+                 gemini_factory: Callable[[], ChatModel],
+                 openai_factory: Callable[[], ChatModel] | None = None):
         self._default = default_provider
-        self._factories = {"anthropic": anthropic_factory, "gemini": gemini_factory}
+        self._factories: dict[str, Callable[[], ChatModel]] = {
+            "anthropic": anthropic_factory,
+            "gemini": gemini_factory,
+        }
+        if openai_factory is not None:
+            self._factories["openai"] = openai_factory
         self._backends: dict[str, ChatModel] = {}
 
     def _backend_for(self, model: str) -> ChatModel:
@@ -303,6 +402,10 @@ class RoutingChat:
             provider = "gemini"
         elif model.startswith("claude"):
             provider = "anthropic"
+        elif "openai" in self._factories and (
+            model.startswith(("gpt-", "codex", "o1", "o3", "o4")) or "codex" in model
+        ):
+            provider = "openai"
         else:
             provider = self._default
         if provider not in self._backends:
@@ -315,10 +418,12 @@ class RoutingChat:
 
 def build_models(settings: Settings) -> tuple[ChatModel, Embedder]:
     gemini_key = _read_key(settings.gemini_api_key_path, "GEMINI_API_KEY")
+    openai_key = _read_key(settings.openai_api_key_path, "OPENAI_API_KEY")
     chat = RoutingChat(
         default_provider=settings.llm_provider,
         anthropic_factory=AnthropicChat,
         gemini_factory=lambda: GeminiChat(api_key=gemini_key, api_url=settings.gemini_api_url),
+        openai_factory=lambda: OpenAIChat(api_key=openai_key, api_url=settings.openai_api_url),
     )
     if settings.effective_embedding_provider == "gemini":
         emb_key = gemini_key or _read_key(settings.embedding_api_key_path, "GEMINI_API_KEY")
@@ -327,7 +432,7 @@ def build_models(settings: Settings) -> tuple[ChatModel, Embedder]:
             api_key=emb_key, dimension=settings.embedding_dimension,
         )
     else:
-        key = _read_key(settings.embedding_api_key_path, "OPENAI_API_KEY")
+        key = _read_key(settings.embedding_api_key_path, "OPENAI_API_KEY") or openai_key
         embedder = HttpEmbedder(
             model=settings.embedding_model, api_url=settings.embedding_api_url,
             api_key=key, dimension=settings.embedding_dimension,

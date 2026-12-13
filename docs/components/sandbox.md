@@ -34,7 +34,7 @@ Container starts as root (env: HARNESS_RUN_ID, HARNESS_RUN_TOKEN, HARNESS_CALLBA
   - Supports `--offline DIR` for `harness eval tasks` (`Offline` reads `DIR/spec.json` and writes `DIR/result.json` + `DIR/patch.bundle`).
 - **Runner adapters (`harness/sandbox/runners.py`):**
   - `ClaudeCode` (`claude-code`, `CLAUDE.md`): `claude -p ... --output-format stream-json --verbose --max-turns N --model M --dangerously-skip-permissions` (`--continue` on retry), sets `ANTHROPIC_BASE_URL=<gateway>/anthropic`.
-  - `Codex` (`codex`, `AGENTS.md`): `codex exec --json --skip-git-repo-check --sandbox danger-full-access --model M <prompt>`, sets `OPENAI_BASE_URL=<gateway>/openai/v1`.
+  - `Codex` (`codex`, `AGENTS.md`): `codex exec --json --skip-git-repo-check --sandbox danger-full-access --model M <prompt>` (`codex exec resume --last --json --skip-git-repo-check --model M <prompt>` on retry), sets `OPENAI_API_KEY=<run_token>`, `CODEX_API_KEY=<run_token>`, and `OPENAI_BASE_URL=<gateway>/openai/v1`.
   - `Gemini` (`gemini`, `GEMINI.md`): `gemini -p ... --output-format stream-json --model M --approval-mode yolo --skip-trust` (`--resume latest` on retry), sets `GEMINI_API_KEY=<run_token>` and `GOOGLE_GEMINI_BASE_URL=<gateway>/gemini`.
 - **Sandbox image (`deploy/sandbox/Dockerfile`):**
   - Bundles Python 3.12, Node 22, Go 1.23, Rust, OpenJDK 17 + Maven, `git`, `ripgrep`, `jq`, `pytest`, `@anthropic-ai/claude-code`, `@openai/codex`, and `@google/gemini-cli`.

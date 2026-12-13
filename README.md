@@ -147,9 +147,10 @@ Edit `deploy/docker-compose/.env`:
 |---|---|---|
 | `HARNESS_WEBHOOK_SECRET` | yes | Secret the GitHub App signs webhooks with (any random string locally: `openssl rand -hex 32`) |
 | `HARNESS_ADMIN_TOKEN` | yes | Bearer token for `/admin/*` (any random string locally) |
-| `HARNESS_LLM_PROVIDER` | no (`anthropic`) | `anthropic` or `gemini` (switches default review, summary, embedding, and task models/runner) |
+| `HARNESS_LLM_PROVIDER` | no (`anthropic`) | `anthropic`, `gemini`, or `openai` (switches default review, summary, embedding, and task models/runner) |
 | `ANTHROPIC_API_KEY` | for Anthropic | Anthropic model key. Only the worker and gateway receive it |
 | `GEMINI_API_KEY` | for Gemini | Google Gemini API key (also powers 1536-dim embeddings and the `gemini` runner). Only the worker and gateway receive it |
+| `OPENAI_API_KEY` | for OpenAI / Codex | OpenAI API key (powers Codex review/chat models, `codex` runner, and 1536-dim embeddings). Only the worker and gateway receive it |
 | `HARNESS_GITHUB_APP_ID` | for real PRs | Numeric id of your GitHub App (register it from [`deploy/github-app-manifest.json`](./deploy/github-app-manifest.json)) |
 | `HARNESS_GITHUB_APP_SLUG` | for real PRs | App slug; events from `<slug>[bot]` are ignored |
 | `HARNESS_REVIEW_MODE` | no (`shadow`) | `shadow` records reviews without posting; `live` posts them |
@@ -161,7 +162,7 @@ And the two secret files (leave them empty to boot the stack without GitHub/embe
 | File | What it is |
 |---|---|
 | `deploy/docker-compose/secrets/github-app.pem` | GitHub App private key |
-| `deploy/docker-compose/secrets/embedding-api-key` | Key for an OpenAI-compatible `/v1/embeddings` endpoint (not needed when `HARNESS_LLM_PROVIDER=gemini`) |
+| `deploy/docker-compose/secrets/embedding-api-key` | Key for an OpenAI-compatible `/v1/embeddings` endpoint (not needed when `HARNESS_LLM_PROVIDER=gemini` or `openai`) |
 
 Every other setting in [`harness/config.py`](./harness/config.py) can be overridden with `HARNESS_<NAME>` (e.g. `HARNESS_REVIEW_MODEL`, `HARNESS_WORKER_CONCURRENCY`, `HARNESS_TASK_MAX_USD_PER_RUN`); nested values use `__`.
 

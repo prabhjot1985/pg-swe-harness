@@ -58,9 +58,9 @@ class Settings(BaseSettings):
     session_ttl_hours: int = 168
     secrets_key: SecretStr = SecretStr("")
 
-    # Provider preset: 'anthropic' or 'gemini'. Setting HARNESS_LLM_PROVIDER=gemini
-    # switches unset model/runner/embedding defaults to Gemini; explicit overrides still win.
-    llm_provider: Literal["anthropic", "gemini"] = "anthropic"
+    # Provider preset: 'anthropic', 'gemini', or 'openai'. Setting HARNESS_LLM_PROVIDER=gemini
+    # or openai switches unset model/runner/embedding defaults; explicit overrides still win.
+    llm_provider: Literal["anthropic", "gemini", "openai"] = "anthropic"
     embedding_provider: Literal["auto", "openai", "gemini"] = "auto"
 
     # Embeddings (spec.md §9.1, cluster-wide). Served by an OpenAI-compatible
@@ -73,6 +73,10 @@ class Settings(BaseSettings):
     # Gemini API credentials (read from file or GEMINI_API_KEY env var).
     gemini_api_url: str = "https://generativelanguage.googleapis.com"
     gemini_api_key_path: str | None = None
+
+    # OpenAI API credentials (read from file or OPENAI_API_KEY env var).
+    openai_api_url: str = "https://api.openai.com/v1"
+    openai_api_key_path: str | None = None
 
     # Models (spec.md §9.1). The Anthropic SDK resolves its own credentials
     # (ANTHROPIC_API_KEY or a workload identity); nothing is stored here.
@@ -135,6 +139,20 @@ class Settings(BaseSettings):
         "gemini-4-hydrogen": ModelPrice(input=Decimal("1.50"), cached_input=Decimal("0.075"),
                                         output=Decimal("7.50")),
         "gemini-embedding-001": ModelPrice(embedding=Decimal("0.15")),
+        "gpt-5.3-codex": ModelPrice(input=Decimal("1.75"), cached_input=Decimal("0.175"),
+                                    output=Decimal("14.00")),
+        "gpt-5.2-codex": ModelPrice(input=Decimal("1.75"), cached_input=Decimal("0.175"),
+                                    output=Decimal("14.00")),
+        "gpt-5.1-codex": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
+                                    output=Decimal("10.00")),
+        "gpt-5.1-codex-max": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
+                                        output=Decimal("10.00")),
+        "gpt-5.1-codex-mini": ModelPrice(input=Decimal("0.25"), cached_input=Decimal("0.025"),
+                                         output=Decimal("2.00")),
+        "gpt-5-codex": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
+                                  output=Decimal("10.00")),
+        "codex-mini-latest": ModelPrice(input=Decimal("1.50"), cached_input=Decimal("0.375"),
+                                        output=Decimal("6.00")),
     })
 
     # Evals (spec.md §11).
@@ -251,6 +269,17 @@ class Settings(BaseSettings):
                 "agent_runner": "gemini",
                 "agent_model": "gemini-2.5-pro",
                 "embedding_model": "gemini-embedding-001",
+            }
+            for field_name, value in defaults.items():
+                if field_name not in self.model_fields_set:
+                    setattr(self, field_name, value)
+        elif self.llm_provider == "openai":
+            defaults = {
+                "review_model": "gpt-5.3-codex",
+                "summary_model": "gpt-5.1-codex-mini",
+                "agent_runner": "codex",
+                "agent_model": "gpt-5.3-codex",
+                "embedding_model": "text-embedding-3-small",
             }
             for field_name, value in defaults.items():
                 if field_name not in self.model_fields_set:
