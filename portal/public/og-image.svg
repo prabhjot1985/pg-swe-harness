@@ -1,0 +1,13 @@
+<svg width="1200" height="630" viewBox="0 0 1200 630" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1200" y2="630" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#0b0d12"/>
+      <stop offset="1" stop-color="#1e1b4b"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#g)"/>
+  <rect x="96" y="96" width="96" height="96" rx="24" fill="#6366f1"/>
+  <path d="M123 160.5 139.5 126h9L165 160.5h-9.6l-3.3-7.5h-16.2l-3.3 7.5H123Zm15.9-15h10.2L144 133.8l-5.1 11.7Z" fill="#fff"/>
+  <text x="96" y="330" fill="#eef0f5" font-family="Inter, system-ui, sans-serif" font-size="84" font-weight="700">AgentHarness</text>
+  <text x="96" y="410" fill="#a3aabb" font-family="Inter, system-ui, sans-serif" font-size="36">Autonomous code review &amp; coding agents for GitHub</text>
+</svg>

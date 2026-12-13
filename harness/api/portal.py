@@ -18,7 +18,10 @@ from harness import secrets_store, spend, tenant_settings
 from harness.api import admin as admin_api
 from harness.api.auth import (
     PortalUser,
-    ScopedActor,
+    Role,
+    ScopedAdmin,
+    ScopedLabeller,
+    ScopedViewer,
     install_url_for,
     oauth_enabled,
     operator_login_enabled,
@@ -149,14 +152,13 @@ async def portal_config(request: Request) -> dict[str, Any]:
 async def list_installations(request: Request, actor: PortalUser) -> dict[str, Any]:
     s: Settings = request.app.state.settings
     month = spend.month_start()
-    if not actor.is_operator and not actor.installation_ids:
-        return {"installations": []}
     async with _pool(request).connection() as conn:
         if actor.is_operator:
             cur = await conn.execute(
                 """
                 SELECT i.id, i.account_login, i.account_type, i.status, i.settings,
-                       i.last_webhook_at, COALESCE(u.spend_usd, 0) AS spend_usd
+                       i.last_webhook_at, COALESCE(u.spend_usd, 0) AS spend_usd,
+                       'admin'::text AS role
                 FROM installations i
                 LEFT JOIN installation_usage_monthly u
                        ON u.installation_id = i.id AND u.month = %s
@@ -168,14 +170,17 @@ async def list_installations(request: Request, actor: PortalUser) -> dict[str, A
             cur = await conn.execute(
                 """
                 SELECT i.id, i.account_login, i.account_type, i.status, i.settings,
-                       i.last_webhook_at, COALESCE(u.spend_usd, 0) AS spend_usd
+                       i.last_webhook_at, COALESCE(u.spend_usd, 0) AS spend_usd,
+                       CASE WHEN i.id = ANY(%s) THEN 'admin' ELSE m.role END AS role
                 FROM installations i
                 LEFT JOIN installation_usage_monthly u
                        ON u.installation_id = i.id AND u.month = %s
-                WHERE i.id = ANY(%s)
+                LEFT JOIN installation_members m
+                       ON m.installation_id = i.id AND lower(m.github_login) = lower(%s)
+                WHERE i.id = ANY(%s) OR m.github_login IS NOT NULL
                 ORDER BY i.id
                 """,
-                (month, list(actor.installation_ids)),
+                (list(actor.installation_ids), month, actor.login, list(actor.installation_ids)),
             )
         installs = await cur.fetchall()
         iids = [i["id"] for i in installs]
@@ -224,6 +229,7 @@ async def list_installations(request: Request, actor: PortalUser) -> dict[str, A
             "account_login": inst["account_login"],
             "account_type": inst["account_type"],
             "status": inst["status"],
+            "role": inst["role"],
             "last_webhook_at": inst["last_webhook_at"],
             "review_mode": ag.review_mode,
             "spend_usd": inst["spend_usd"],
@@ -251,7 +257,7 @@ _WINDOW_INTERVALS: dict[str, str | None] = {
 async def installation_overview(
     request: Request,
     iid: int,
-    actor: ScopedActor,
+    actor: ScopedViewer,
     window: Literal["24h", "7d", "30d", "all"] = "30d",
 ) -> dict[str, Any]:
     s: Settings = request.app.state.settings
@@ -387,6 +393,74 @@ async def installation_overview(
             )
         ).fetchone()
 
+        daily_spend_rows = await (
+            await conn.execute(
+                """
+                WITH days AS (
+                    SELECT generate_series(
+                        (now() AT TIME ZONE 'UTC')::date - 29,
+                        (now() AT TIME ZONE 'UTC')::date,
+                        interval '1 day'
+                    )::date AS d
+                ),
+                rv AS (
+                    SELECT (created_at AT TIME ZONE 'UTC')::date AS d,
+                           COALESCE(sum(cost_usd), 0) AS usd
+                    FROM reviews
+                    WHERE installation_id = %s AND created_at >= now() - interval '30 days'
+                    GROUP BY 1
+                ),
+                tr AS (
+                    SELECT (created_at AT TIME ZONE 'UTC')::date AS d,
+                           COALESCE(sum(cost_usd), 0) AS usd
+                    FROM task_runs
+                    WHERE installation_id = %s AND created_at >= now() - interval '30 days'
+                    GROUP BY 1
+                )
+                SELECT to_char(days.d, 'YYYY-MM-DD') AS date,
+                       COALESCE(rv.usd, 0) + COALESCE(tr.usd, 0) AS spend_usd
+                FROM days
+                LEFT JOIN rv ON rv.d = days.d
+                LEFT JOIN tr ON tr.d = days.d
+                ORDER BY days.d
+                """,
+                (iid, iid),
+            )
+        ).fetchall()
+
+        prev_period: dict[str, Any] | None = None
+        if interval:
+            prev_row = await (
+                await conn.execute(
+                    f"""
+                    SELECT
+                        (SELECT count(*) FROM reviews
+                         WHERE installation_id = %s
+                           AND created_at >= now() - (interval '{interval}' * 2)
+                           AND created_at < now() - interval '{interval}') AS reviews_count,
+                        (SELECT count(*) FROM tasks
+                         WHERE installation_id = %s
+                           AND created_at >= now() - (interval '{interval}' * 2)
+                           AND created_at < now() - interval '{interval}') AS tasks_count,
+                        (SELECT COALESCE(sum(cost_usd), 0) FROM reviews
+                         WHERE installation_id = %s
+                           AND created_at >= now() - (interval '{interval}' * 2)
+                           AND created_at < now() - interval '{interval}')
+                        + (SELECT COALESCE(sum(cost_usd), 0) FROM task_runs
+                           WHERE installation_id = %s
+                             AND created_at >= now() - (interval '{interval}' * 2)
+                             AND created_at < now() - interval '{interval}') AS spend_usd
+                    """,
+                    (iid, iid, iid, iid),
+                )
+            ).fetchone()
+            if prev_row is not None:
+                prev_period = {
+                    "reviews_count": int(prev_row["reviews_count"]),
+                    "tasks_count": int(prev_row["tasks_count"]),
+                    "spend_usd": prev_row["spend_usd"],
+                }
+
     overrides = inst["settings"] or {}
     ceiling = tenant_settings.effective_ceiling_usd(s, overrides)
     ts = tenant_settings.task_settings(s, overrides)
@@ -487,6 +561,8 @@ async def installation_overview(
         "repositories": repo_list,
         "queue": queue_counts,
         "dead_jobs": dead_jobs,
+        "daily_spend": daily_spend_rows,
+        "previous_period": prev_period,
     }
 
 
@@ -495,7 +571,7 @@ async def installation_overview(
 # ---------------------------------------------------------------------------
 
 @router.get("/installations/{iid}/settings")
-async def get_settings(request: Request, iid: int, actor: ScopedActor) -> dict[str, Any]:
+async def get_settings(request: Request, iid: int, actor: ScopedViewer) -> dict[str, Any]:
     s: Settings = request.app.state.settings
     async with _pool(request).connection() as conn:
         cur = await conn.execute("SELECT settings FROM installations WHERE id = %s", (iid,))
@@ -512,7 +588,7 @@ async def get_settings(request: Request, iid: int, actor: ScopedActor) -> dict[s
 
 @router.put("/installations/{iid}/settings")
 async def put_settings(
-    request: Request, iid: int, actor: ScopedActor, body: admin_api.TenantSettings
+    request: Request, iid: int, actor: ScopedAdmin, body: admin_api.TenantSettings
 ) -> dict[str, Any]:
     s: Settings = request.app.state.settings
     admin_api.validate_tenant_settings(s, body)
@@ -535,7 +611,7 @@ async def put_settings(
 
 @router.patch("/installations/{iid}/settings")
 async def patch_settings(
-    request: Request, iid: int, actor: ScopedActor, patch: dict[str, Any]
+    request: Request, iid: int, actor: ScopedAdmin, patch: dict[str, Any]
 ) -> dict[str, Any]:
     s: Settings = request.app.state.settings
     async with _pool(request).connection() as conn, conn.transaction():
@@ -569,7 +645,7 @@ class SecretPutBody(BaseModel):
 
 
 @router.get("/installations/{iid}/secrets")
-async def list_secrets(request: Request, iid: int, actor: ScopedActor) -> dict[str, Any]:
+async def list_secrets(request: Request, iid: int, actor: ScopedViewer) -> dict[str, Any]:
     async with _pool(request).connection() as conn:
         keys = await secrets_store.list_provider_keys(conn, iid)
     return {"secrets": keys}
@@ -580,7 +656,7 @@ async def put_secret(
     request: Request,
     iid: int,
     provider: Literal["anthropic", "gemini", "openai"],
-    actor: ScopedActor,
+    actor: ScopedAdmin,
     body: SecretPutBody,
 ) -> dict[str, Any]:
     s: Settings = request.app.state.settings
@@ -601,7 +677,7 @@ async def delete_secret(
     request: Request,
     iid: int,
     provider: Literal["anthropic", "gemini", "openai"],
-    actor: ScopedActor,
+    actor: ScopedAdmin,
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn, conn.transaction():
         deleted = await secrets_store.delete_provider_key(conn, iid, provider)
@@ -614,7 +690,7 @@ async def delete_secret(
 
 @router.post("/installations/{iid}/repositories/{repo_id}/reindex")
 async def reindex_repository(
-    request: Request, iid: int, repo_id: int, actor: ScopedActor
+    request: Request, iid: int, repo_id: int, actor: ScopedAdmin
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn, conn.transaction():
         cur = await conn.execute(
@@ -640,7 +716,7 @@ async def reindex_repository(
 
 @router.post("/installations/{iid}/repositories/reindex-pending")
 async def reindex_pending_repositories(
-    request: Request, iid: int, actor: ScopedActor
+    request: Request, iid: int, actor: ScopedAdmin
 ) -> dict[str, Any]:
     queued = 0
     async with _pool(request).connection() as conn, conn.transaction():
@@ -669,7 +745,7 @@ async def reindex_pending_repositories(
 async def list_jobs(
     request: Request,
     iid: int,
-    actor: ScopedActor,
+    actor: ScopedViewer,
     status: admin_api.JobStatus = "dead",
     kind: str | None = None,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -712,7 +788,7 @@ class BulkRetryDeadBody(BaseModel):
 async def retry_dead_jobs(
     request: Request,
     iid: int,
-    actor: ScopedActor,
+    actor: ScopedAdmin,
     body: BulkRetryDeadBody | None = None,
 ) -> dict[str, Any]:
     clauses, params = ["installation_id = %s", "status = 'dead'"], [iid]
@@ -754,7 +830,7 @@ async def retry_dead_jobs(
 
 @router.post("/installations/{iid}/jobs/{job_id}/retry")
 async def retry_job(
-    request: Request, iid: int, job_id: int, actor: ScopedActor
+    request: Request, iid: int, job_id: int, actor: ScopedAdmin
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn, conn.transaction():
         await admin_api.retry_job_in_db(conn, job_id, installation_id=iid)
@@ -769,7 +845,7 @@ async def retry_job(
 async def list_tasks(
     request: Request,
     iid: int,
-    actor: ScopedActor,
+    actor: ScopedViewer,
     status: admin_api.TaskStatus | None = None,
     repo: str | None = None,
     q: str | None = None,
@@ -888,7 +964,7 @@ async def _load_task_detail(conn, iid: int, task_id: int) -> dict[str, Any] | No
 
 @router.get("/installations/{iid}/tasks/{task_id}")
 async def get_task(
-    request: Request, iid: int, task_id: int, actor: ScopedActor
+    request: Request, iid: int, task_id: int, actor: ScopedViewer
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn:
         detail = await _load_task_detail(conn, iid, task_id)
@@ -912,7 +988,7 @@ async def stream_task(
     request: Request,
     iid: int,
     task_id: int,
-    actor: ScopedActor,
+    actor: ScopedViewer,
     last_event_id: int = 0,
     once: bool = False,
 ) -> StreamingResponse:
@@ -968,7 +1044,7 @@ async def stream_task(
 
 @router.post("/installations/{iid}/tasks/{task_id}/cancel")
 async def cancel_task(
-    request: Request, iid: int, task_id: int, actor: ScopedActor
+    request: Request, iid: int, task_id: int, actor: ScopedAdmin
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn, conn.transaction():
         cur = await conn.execute(
@@ -1001,7 +1077,7 @@ async def cancel_task(
 
 @router.post("/installations/{iid}/tasks/{task_id}/retry")
 async def retry_task(
-    request: Request, iid: int, task_id: int, actor: ScopedActor
+    request: Request, iid: int, task_id: int, actor: ScopedAdmin
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn, conn.transaction():
         cur = await conn.execute(
@@ -1054,7 +1130,7 @@ class PortalRulePatch(BaseModel):
 async def list_wiki_rules(
     request: Request,
     iid: int,
-    actor: ScopedActor,
+    actor: ScopedViewer,
     repo_id: int | None = None,
     status: admin_api.RuleStatus | None = "active",
     flagged: bool = False,
@@ -1086,7 +1162,7 @@ async def list_wiki_rules(
 
 @router.post("/installations/{iid}/wiki/rules")
 async def seed_wiki_rule(
-    request: Request, iid: int, actor: ScopedActor, body: PortalSeedRule
+    request: Request, iid: int, actor: ScopedAdmin, body: PortalSeedRule
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn, conn.transaction():
         if body.repo_id is not None:
@@ -1107,7 +1183,7 @@ async def seed_wiki_rule(
 
 @router.patch("/installations/{iid}/wiki/rules/{rule_id}")
 async def patch_wiki_rule(
-    request: Request, iid: int, rule_id: int, actor: ScopedActor, body: PortalRulePatch
+    request: Request, iid: int, rule_id: int, actor: ScopedAdmin, body: PortalRulePatch
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn, conn.transaction():
         await admin_api.patch_rule_in_db(
@@ -1118,7 +1194,7 @@ async def patch_wiki_rule(
 
 @router.get("/installations/{iid}/wiki/candidates")
 async def wiki_candidates(
-    request: Request, iid: int, actor: ScopedActor
+    request: Request, iid: int, actor: ScopedViewer
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn:
         return await admin_api.wiki_candidates_data(conn, iid)
@@ -1126,7 +1202,7 @@ async def wiki_candidates(
 
 @router.post("/installations/{iid}/wiki/candidates/{candidate_id}/dismiss")
 async def dismiss_wiki_candidate(
-    request: Request, iid: int, candidate_id: int, actor: ScopedActor
+    request: Request, iid: int, candidate_id: int, actor: ScopedAdmin
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn, conn.transaction():
         cur = await conn.execute(
@@ -1156,7 +1232,7 @@ class PortalRerunRequest(BaseModel):
 async def list_pr_reviews(
     request: Request,
     iid: int,
-    actor: ScopedActor,
+    actor: ScopedViewer,
     status: PRStatus | None = None,
     repo: str | None = None,
     q: str | None = None,
@@ -1234,7 +1310,7 @@ async def list_pr_reviews(
 
 @router.post("/installations/{iid}/reviews/rerun")
 async def rerun_pr_review(
-    request: Request, iid: int, actor: ScopedActor, body: PortalRerunRequest
+    request: Request, iid: int, actor: ScopedAdmin, body: PortalRerunRequest
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn, conn.transaction():
         return await admin_api.rerun_review_in_db(
@@ -1246,7 +1322,7 @@ async def rerun_pr_review(
 async def list_shadow_reviews(
     request: Request,
     iid: int,
-    actor: ScopedActor,
+    actor: ScopedViewer,
     unlabeled: bool = False,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict[str, Any]:
@@ -1263,7 +1339,7 @@ async def label_shadow_finding(
     iid: int,
     review_id: int,
     finding_id: str,
-    actor: ScopedActor,
+    actor: ScopedLabeller,
     body: admin_api.LabelRequest,
 ) -> dict[str, Any]:
     async with _pool(request).connection() as conn, conn.transaction():
@@ -1281,7 +1357,7 @@ async def label_shadow_finding(
 
 @router.get("/installations/{iid}/reviews/shadow/report")
 async def shadow_report(
-    request: Request, iid: int, actor: ScopedActor
+    request: Request, iid: int, actor: ScopedViewer
 ) -> dict[str, Any]:
     s: Settings = request.app.state.settings
     async with _pool(request).connection() as conn:
@@ -1290,6 +1366,130 @@ async def shadow_report(
 
 @router.post("/installations/{iid}/reviews/promote-live")
 async def promote_reviews_live(
-    request: Request, iid: int, actor: ScopedActor
+    request: Request, iid: int, actor: ScopedAdmin
 ) -> dict[str, Any]:
     return await patch_settings(request, iid, actor, {"review": {"mode": "live"}})
+
+
+# ---------------------------------------------------------------------------
+# Audit Log & Members RBAC
+# ---------------------------------------------------------------------------
+
+@router.get("/installations/{iid}/audit")
+async def list_audit_events(
+    request: Request,
+    iid: int,
+    actor: ScopedViewer,
+    action: str | None = None,
+    actor_filter: str | None = Query(default=None, alias="actor"),
+    q: str | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> dict[str, Any]:
+    clauses, params = ["installation_id = %s"], [iid]
+    if action and action.strip():
+        clauses.append("method = %s")
+        params.append(action.strip().upper())
+    if actor_filter and actor_filter.strip():
+        clauses.append("lower(actor) = lower(%s)")
+        params.append(actor_filter.strip())
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        clauses.append("(action ILIKE %s OR actor ILIKE %s OR path ILIKE %s)")
+        params.extend([like, like, like])
+    where_sql = " AND ".join(clauses)
+    async with _pool(request).connection() as conn:
+        total = (
+            await (
+                await conn.execute(
+                    f"SELECT count(*) AS n FROM audit_events WHERE {where_sql}", params
+                )
+            ).fetchone()
+        )["n"]
+        rows = await (
+            await conn.execute(
+                f"""
+                SELECT id, installation_id, actor, action, method, path,
+                       request_id, meta, created_at
+                FROM audit_events
+                WHERE {where_sql}
+                ORDER BY id DESC
+                LIMIT %s OFFSET %s
+                """,
+                [*params, limit, offset],
+            )
+        ).fetchall()
+    return {
+        "events": rows,
+        "total": int(total),
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + len(rows) < int(total),
+    }
+
+
+class MemberRoleBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Role
+
+
+@router.get("/installations/{iid}/members")
+async def list_members(
+    request: Request, iid: int, actor: ScopedViewer
+) -> dict[str, Any]:
+    async with _pool(request).connection() as conn:
+        rows = await (
+            await conn.execute(
+                """
+                SELECT installation_id, github_login, role, added_by, created_at, updated_at
+                FROM installation_members
+                WHERE installation_id = %s
+                ORDER BY lower(github_login)
+                """,
+                (iid,),
+            )
+        ).fetchall()
+    return {"members": rows}
+
+
+@router.put("/installations/{iid}/members/{github_login}")
+async def upsert_member(
+    request: Request,
+    iid: int,
+    github_login: str,
+    actor: ScopedAdmin,
+    body: MemberRoleBody,
+) -> dict[str, Any]:
+    login = github_login.strip().lstrip("@")
+    if not login or len(login) > 100 or any(c.isspace() for c in login):
+        raise HTTPException(422, "invalid github_login")
+    async with _pool(request).connection() as conn, conn.transaction():
+        row = await (
+            await conn.execute(
+                """
+                INSERT INTO installation_members (installation_id, github_login, role, added_by)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (installation_id, github_login)
+                DO UPDATE SET role = EXCLUDED.role,
+                              added_by = EXCLUDED.added_by,
+                              updated_at = now()
+                RETURNING installation_id, github_login, role, added_by, created_at, updated_at
+                """,
+                (iid, login, body.role, actor.login),
+            )
+        ).fetchone()
+    return row
+
+
+@router.delete("/installations/{iid}/members/{github_login}")
+async def delete_member(
+    request: Request, iid: int, github_login: str, actor: ScopedAdmin
+) -> dict[str, Any]:
+    login = github_login.strip().lstrip("@")
+    async with _pool(request).connection() as conn, conn.transaction():
+        cur = await conn.execute(
+            "DELETE FROM installation_members"
+            " WHERE installation_id = %s AND lower(github_login) = lower(%s)",
+            (iid, login),
+        )
+    return {"github_login": login, "deleted": cur.rowcount > 0}

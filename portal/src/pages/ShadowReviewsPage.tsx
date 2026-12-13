@@ -1,187 +1,238 @@
-import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Rocket, Sparkles } from "lucide-react";
-import { api, fmtPct, fmtUsd, ShadowReport, ShadowReview } from "../api/client";
-import { EmptyState } from "../components/EmptyState";
-import { StatusBadge } from "../components/StatusBadge";
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CheckCircle2, Eye, Rocket, Sparkles } from "lucide-react";
+import { toast } from "sonner";
+import { api, fmtPct, fmtUsd, ShadowReview } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import {
+  Badge,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  Checkbox,
+  EmptyState,
+  getErrorMessage,
+  Input,
+  PageHeader,
+  PageSkeleton,
+  QueryError,
+  StatusBadge,
+  useConfirm,
+} from "../ui";
 
 export function ShadowReviewsPage() {
-  const { selectedId } = useAuth();
-  const [report, setReport] = useState<ShadowReport | null>(null);
-  const [reviews, setReviews] = useState<ShadowReview[]>([]);
+  const { selectedId, activeInstallation, can } = useAuth();
+  const confirm = useConfirm();
+  const qc = useQueryClient();
   const [unlabeledOnly, setUnlabeledOnly] = useState(false);
   const [notes, setNotes] = useState<Record<string, string>>({});
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    if (!selectedId) return;
-    setError(null);
-    try {
-      const [rep, rev] = await Promise.all([
-        api.shadowReport(selectedId),
-        api.listShadowReviews(selectedId, unlabeledOnly),
-      ]);
-      setReport(rep);
-      setReviews(rev.reviews);
-    } catch (err: any) {
-      setError(err?.message || "Failed to load shadow reviews");
-    }
-  }, [selectedId, unlabeledOnly]);
+  const reportQuery = useQuery({
+    queryKey: ["shadow-report", selectedId],
+    queryFn: () => api.shadowReport(selectedId!),
+    enabled: !!selectedId,
+  });
 
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const reviewsQuery = useQuery({
+    queryKey: ["shadow-reviews", selectedId, unlabeledOnly],
+    queryFn: () => api.listShadowReviews(selectedId!, unlabeledOnly),
+    enabled: !!selectedId,
+  });
 
-  async function onLabel(
-    reviewId: number,
-    findingId: string,
-    verdict: "valid" | "invalid" | "nit"
-  ) {
-    if (!selectedId) return;
-    const key = `${reviewId}:${findingId}`;
-    setBusyKey(key);
-    try {
-      await api.labelFinding(selectedId, reviewId, findingId, {
-        verdict,
-        note: notes[key]?.trim() || undefined,
-      });
-      await load();
-    } catch (err: any) {
-      setError(err?.message || "Failed to save label");
-    } finally {
-      setBusyKey(null);
-    }
-  }
+  const labelMut = useMutation({
+    mutationFn: ({
+      reviewId,
+      findingId,
+      verdict,
+      note,
+    }: {
+      reviewId: number;
+      findingId: string;
+      verdict: "valid" | "invalid" | "nit";
+      note?: string;
+    }) => api.labelFinding(selectedId!, reviewId, findingId, { verdict, note }),
+    onMutate: async ({ reviewId, findingId, verdict, note }) => {
+      const qKey = ["shadow-reviews", selectedId, unlabeledOnly];
+      await qc.cancelQueries({ queryKey: qKey });
+      const prev = qc.getQueryData<{ reviews: ShadowReview[] }>(qKey);
+      if (prev) {
+        qc.setQueryData<{ reviews: ShadowReview[] }>(qKey, {
+          reviews: prev.reviews.map((rv) =>
+            rv.review_id !== reviewId
+              ? rv
+              : {
+                  ...rv,
+                  findings: rv.findings.map((f) =>
+                    f.finding_id !== findingId
+                      ? f
+                      : {
+                          ...f,
+                          label: {
+                            verdict,
+                            note: note ?? null,
+                            labeled_by: "you",
+                            labeled_at: new Date().toISOString(),
+                          },
+                        }
+                  ),
+                }
+          ),
+        });
+      }
+      return { prev, qKey };
+    },
+    onError: (err, _vars, ctx) => {
+      if (ctx?.prev) qc.setQueryData(ctx.qKey, ctx.prev);
+      toast.error(getErrorMessage(err, "Failed to save label"));
+    },
+    onSuccess: (_res, vars) => {
+      toast.success(`Marked finding as ${vars.verdict}`);
+      void qc.invalidateQueries({ queryKey: ["shadow-report", selectedId] });
+      void qc.invalidateQueries({ queryKey: ["shadow-reviews", selectedId] });
+    },
+  });
 
-  async function onPromoteLive() {
-    if (!selectedId) return;
-    setBusyKey("promote");
-    try {
-      await api.promoteLive(selectedId);
-      await load();
-    } catch (err: any) {
-      setError(err?.message || "Failed to promote to live");
-    } finally {
-      setBusyKey(null);
-    }
-  }
+  const promoteMut = useMutation({
+    mutationFn: () => api.promoteLive(selectedId!),
+    onSuccess: () => {
+      toast.success("Promoted installation reviews to Live mode");
+      void qc.invalidateQueries({ queryKey: ["shadow-report", selectedId] });
+      void qc.invalidateQueries({ queryKey: ["overview", selectedId] });
+    },
+    onError: (err) => toast.error(getErrorMessage(err, "Failed to promote to live")),
+  });
+
+  const canLabel = can("labeller");
+  const canAdmin = can("admin");
+  const labelReason = canLabel ? null : "Requires labeller or admin role";
+  const adminReason = canAdmin ? null : "Requires admin role for this installation";
+
+  const handlePromote = async () => {
+    const org = activeInstallation?.account_login ?? "confirm";
+    const ok = await confirm({
+      title: `Promote ${org} to Live reviews?`,
+      description:
+        "PR reviews will start posting inline comments and review verdicts directly on GitHub pull requests.",
+      consequences: [
+        "All repositories inheriting installation defaults will switch from shadow to live mode.",
+        "You can revert to shadow mode anytime from Settings.",
+      ],
+      confirmLabel: "Promote to Live",
+      tone: "warning",
+      typeToConfirm: org,
+    });
+    if (ok) promoteMut.mutate();
+  };
 
   if (!selectedId) {
     return (
       <EmptyState
+        icon={Eye}
         title="No installation selected"
         description="Select an installation to label shadow review findings and inspect readiness."
       />
     );
   }
 
+  if ((reportQuery.isLoading || reviewsQuery.isLoading) && !reportQuery.data && !reviewsQuery.data) {
+    return <PageSkeleton />;
+  }
+
+  if (reportQuery.error && !reportQuery.data) {
+    return <QueryError error={reportQuery.error} onRetry={() => void reportQuery.refetch()} />;
+  }
+
+  const report = reportQuery.data;
+  const reviews = reviewsQuery.data?.reviews ?? [];
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-zinc-100">Shadow Reviews & Readiness</h1>
-          <p className="text-xs text-zinc-400">
-            Label shadow findings as valid, invalid, or nit to measure precision before promoting to
-            live
-          </p>
-        </div>
-        <label className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300">
-          <input
-            type="checkbox"
-            checked={unlabeledOnly}
-            onChange={(e) => setUnlabeledOnly(e.target.checked)}
-            className="h-3.5 w-3.5 rounded border-zinc-600 bg-zinc-950 text-emerald-500"
-          />
-          Unlabeled only
-        </label>
-      </div>
-
-      {error && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-300">
-          {error}
-        </div>
-      )}
+      <PageHeader
+        title="Shadow Reviews & Readiness"
+        description="Label shadow findings as valid, invalid, or nit to measure precision before promoting to live"
+        actions={
+          <div className="rounded-lg border border-border bg-surface px-3 py-1.5">
+            <Checkbox
+              label="Unlabeled only"
+              checked={unlabeledOnly}
+              onChange={setUnlabeledOnly}
+            />
+          </div>
+        }
+      />
 
       {report && (
-        <div
-          className={`rounded-xl border p-5 ${
-            report.ready
-              ? "border-emerald-500/30 bg-emerald-500/10"
-              : "border-zinc-800 bg-zinc-900"
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                {report.ready ? (
-                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                ) : (
-                  <Sparkles className="h-4 w-4 text-amber-400" />
-                )}
-                <span className="text-sm font-semibold text-zinc-100">
-                  {report.ready ? "Ready for Live Mode" : "Shadow Week In Progress"}
-                </span>
+        <Card className={report.ready ? "border-success/35 bg-success/5" : ""}>
+          <CardHeader
+            icon={report.ready ? CheckCircle2 : Sparkles}
+            title={
+              <span className="flex flex-wrap items-center gap-2">
+                {report.ready ? "Ready for Live Mode" : "Shadow Week In Progress"}
                 <StatusBadge status={report.review_mode} />
-              </div>
-              <p className="font-mono text-xs text-zinc-400">
-                Targets: ≥ {report.targets.min_days} days · ≥ {report.targets.min_labeled}{" "}
-                labeled · precision ≥ {fmtPct(report.targets.precision)}
-              </p>
-            </div>
-            {report.review_mode !== "live" && (
-              <button
-                onClick={() => void onPromoteLive()}
-                disabled={busyKey === "promote"}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-              >
-                <Rocket className="h-3.5 w-3.5" />
-                Promote to Live
-              </button>
-            )}
-          </div>
-
+              </span>
+            }
+            description={
+              <span className="font-mono text-xs">
+                Targets: ≥ {report.targets.min_days} days · ≥ {report.targets.min_labeled} labeled ·
+                precision ≥ {fmtPct(report.targets.precision)}
+              </span>
+            }
+            actions={
+              report.review_mode !== "live" ? (
+                <Button
+                  variant="primary"
+                  icon={Rocket}
+                  loading={promoteMut.isPending}
+                  disabledReason={adminReason}
+                  onClick={() => void handlePromote()}
+                >
+                  Promote to Live
+                </Button>
+              ) : null
+            }
+          />
           {report.configs.length > 0 && (
-            <div className="mt-4 overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950/70">
-              <table className="w-full text-left text-xs">
-                <thead className="text-zinc-400">
-                  <tr className="border-b border-zinc-800">
-                    <th className="px-4 py-2 font-medium">Config</th>
-                    <th className="px-3 py-2 font-medium">Reviews</th>
-                    <th className="px-3 py-2 font-medium">Days</th>
-                    <th className="px-3 py-2 font-medium">Labeled</th>
-                    <th className="px-3 py-2 font-medium">Valid / Invalid / Nit</th>
-                    <th className="px-3 py-2 font-medium">Precision</th>
-                    <th className="px-3 py-2 font-medium">Cost / Review</th>
-                    <th className="px-4 py-2 font-medium">Status</th>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="border-b border-border bg-surface-2/70 text-xs text-fg-subtle">
+                  <tr>
+                    <th className="px-5 py-2.5 font-medium">Config</th>
+                    <th className="px-3 py-2.5 font-medium">Reviews</th>
+                    <th className="px-3 py-2.5 font-medium">Days</th>
+                    <th className="px-3 py-2.5 font-medium">Labeled</th>
+                    <th className="px-3 py-2.5 font-medium">Valid / Invalid / Nit</th>
+                    <th className="px-3 py-2.5 font-medium">Precision</th>
+                    <th className="px-3 py-2.5 font-medium">Cost / Review</th>
+                    <th className="px-5 py-2.5 font-medium">Status</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-zinc-800">
+                <tbody className="divide-y divide-border">
                   {report.configs.map((c) => (
                     <tr key={`${c.prompt_version}:${c.model}`}>
-                      <td className="px-4 py-2.5 font-mono text-zinc-200">
+                      <td className="px-5 py-3 font-mono text-xs text-fg">
                         {c.model} · {c.prompt_version}
                         {c.current ? " (active)" : ""}
                       </td>
-                      <td className="px-3 py-2.5 font-mono">{c.reviews}</td>
-                      <td className="px-3 py-2.5 font-mono">{c.days}</td>
-                      <td className="px-3 py-2.5 font-mono">
+                      <td className="px-3 py-3 font-mono text-xs tabular">{c.reviews}</td>
+                      <td className="px-3 py-3 font-mono text-xs tabular">{c.days}</td>
+                      <td className="px-3 py-3 font-mono text-xs tabular">
                         {c.labeled}/{c.findings}
                       </td>
-                      <td className="px-3 py-2.5 font-mono">
+                      <td className="px-3 py-3 font-mono text-xs tabular">
                         {c.valid} / {c.invalid} / {c.nit}
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-emerald-300">
+                      <td className="px-3 py-3 font-mono text-xs font-semibold text-success-fg tabular">
                         {fmtPct(c.precision)}
                       </td>
-                      <td className="px-3 py-2.5 font-mono">{fmtUsd(c.cost_per_review_usd, 4)}</td>
-                      <td className="px-4 py-2.5">
+                      <td className="px-3 py-3 font-mono text-xs tabular">
+                        {fmtUsd(c.cost_per_review_usd, 4)}
+                      </td>
+                      <td className="px-5 py-3">
                         {c.ready ? (
                           <StatusBadge status="ready" />
                         ) : (
-                          <span className="text-[11px] text-amber-300">
-                            {c.blockers.join("; ")}
-                          </span>
+                          <span className="text-xs text-warning-fg">{c.blockers.join("; ")}</span>
                         )}
                       </td>
                     </tr>
@@ -190,59 +241,57 @@ export function ShadowReviewsPage() {
               </table>
             </div>
           )}
-        </div>
+        </Card>
       )}
 
       {reviews.length === 0 ? (
         <EmptyState
+          icon={Eye}
           title="No shadow reviews found"
-          description="Open PRs while review.mode is set to shadow to inspect and label findings here."
+          description="Open PRs while review mode is set to shadow to inspect and label findings here."
         />
       ) : (
         <div className="space-y-4">
           {reviews.map((rv) => (
-            <div key={rv.review_id} className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
-                <div>
-                  <div className="text-sm font-semibold text-zinc-100">
-                    {rv.repo} #{rv.pr_number} · {rv.title}
-                  </div>
-                  <div className="mt-0.5 font-mono text-xs text-zinc-400">
+            <Card key={rv.review_id}>
+              <CardHeader
+                title={`${rv.repo} #${rv.pr_number} · ${rv.title}`}
+                description={
+                  <span className="font-mono text-xs">
                     Review #{rv.review_id} · {rv.model} · {rv.head_sha.slice(0, 10)} ·{" "}
                     {fmtUsd(rv.cost_usd, 4)}
-                  </div>
-                </div>
-                <span className="font-mono text-xs text-zinc-400">
-                  {rv.findings.length} findings
-                </span>
-              </div>
-
-              <div className="mt-4 space-y-3">
+                  </span>
+                }
+                actions={<Badge mono>{rv.findings.length} findings</Badge>}
+              />
+              <CardBody className="space-y-3">
                 {rv.findings.length === 0 ? (
-                  <div className="text-xs text-zinc-500">Clean review (0 findings).</div>
+                  <p className="text-sm text-fg-subtle">Clean review (0 findings).</p>
                 ) : (
                   rv.findings.map((f) => {
                     const key = `${rv.review_id}:${f.finding_id}`;
+                    const busy =
+                      labelMut.isPending &&
+                      labelMut.variables?.reviewId === rv.review_id &&
+                      labelMut.variables?.findingId === f.finding_id;
                     return (
                       <div
                         key={f.finding_id}
-                        className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-4"
+                        className="rounded-lg border border-border bg-surface-2/50 p-4"
                       >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="space-y-1">
+                        <div className="flex flex-wrap items-start justify-between gap-4">
+                          <div className="min-w-0 flex-1 space-y-1.5">
                             <div className="flex flex-wrap items-center gap-2">
                               <StatusBadge status={f.severity} />
-                              <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
-                                {f.category}
-                              </span>
-                              <span className="font-mono text-xs text-zinc-400">
+                              <Badge mono>{f.category}</Badge>
+                              <span className="font-mono text-xs text-fg-muted">
                                 {f.file}:{f.line_start}-{f.line_end}
                               </span>
                               {f.label && <StatusBadge status={f.label.verdict} />}
                             </div>
-                            <div className="text-sm font-medium text-zinc-100">{f.title}</div>
+                            <div className="text-sm font-medium text-fg">{f.title}</div>
                             {f.body && (
-                              <p className="whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">
+                              <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-fg-muted">
                                 {f.body}
                               </p>
                             )}
@@ -250,29 +299,41 @@ export function ShadowReviewsPage() {
 
                           <div className="flex shrink-0 flex-col items-end gap-2">
                             <div className="flex items-center gap-1.5">
-                              {(["valid", "invalid", "nit"] as const).map((verdict) => (
-                                <button
-                                  key={verdict}
-                                  onClick={() => void onLabel(rv.review_id, f.finding_id, verdict)}
-                                  disabled={busyKey === key}
-                                  className={`rounded-md border px-2.5 py-1 text-xs font-medium capitalize transition ${
-                                    f.label?.verdict === verdict
-                                      ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
-                                      : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
-                                  }`}
-                                >
-                                  {verdict}
-                                </button>
-                              ))}
+                              {(["valid", "invalid", "nit"] as const).map((verdict) => {
+                                const selected = f.label?.verdict === verdict;
+                                return (
+                                  <Button
+                                    key={verdict}
+                                    size="xs"
+                                    variant={selected ? "primary" : "secondary"}
+                                    aria-pressed={selected}
+                                    loading={busy && labelMut.variables?.verdict === verdict}
+                                    disabledReason={labelReason}
+                                    onClick={() =>
+                                      labelMut.mutate({
+                                        reviewId: rv.review_id,
+                                        findingId: f.finding_id,
+                                        verdict,
+                                        note: notes[key]?.trim() || undefined,
+                                      })
+                                    }
+                                    className="capitalize"
+                                  >
+                                    {verdict}
+                                  </Button>
+                                );
+                              })}
                             </div>
-                            <input
-                              type="text"
-                              placeholder="Optional note..."
+                            <Input
+                              controlSize="sm"
+                              aria-label={`Note for finding ${f.finding_id}`}
+                              placeholder="Optional note…"
+                              disabled={!canLabel}
                               value={notes[key] ?? f.label?.note ?? ""}
                               onChange={(e) =>
                                 setNotes((prev) => ({ ...prev, [key]: e.target.value }))
                               }
-                              className="w-48 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 placeholder-zinc-600 focus:border-emerald-500 focus:outline-none"
+                              className="w-52 text-xs"
                             />
                           </div>
                         </div>
@@ -280,8 +341,8 @@ export function ShadowReviewsPage() {
                     );
                   })
                 )}
-              </div>
-            </div>
+              </CardBody>
+            </Card>
           ))}
         </div>
       )}

@@ -1,135 +1,264 @@
-import { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
-import { AlertTriangle, RefreshCw, RotateCcw } from "lucide-react";
+import { useMemo } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  Download,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  TrendingUp,
+} from "lucide-react";
+import { Link, useSearchParams } from "react-router-dom";
+import { toast } from "sonner";
 import {
   api,
+  DailySpendPoint,
+  DeadJob,
+  fmtCompact,
+  fmtDate,
   fmtNum,
   fmtPct,
-  fmtRelative,
   fmtUsd,
-  InstallationOverview,
   OverviewWindow,
+  pctChange,
+  RepositoryInfo,
+  toNumber,
 } from "../api/client";
-import { EmptyState } from "../components/EmptyState";
-import { StatusBadge } from "../components/StatusBadge";
 import { TokenBreakdownBar } from "../components/TokenBreakdownBar";
 import { useAuth } from "../context/AuthContext";
+import { exportCsv } from "../lib/export";
+import {
+  Badge,
+  Banner,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  Column,
+  DataTable,
+  EmptyState,
+  getErrorMessage,
+  PageHeader,
+  QueryError,
+  SearchInput,
+  SegmentedControl,
+  Select,
+  SkeletonCard,
+  SkeletonStatGrid,
+  StatusBadge,
+  StopRowClick,
+  Timestamp,
+  Tooltip,
+  useConfirm,
+} from "../ui";
 
-const WINDOWS: Array<{ id: OverviewWindow; label: string }> = [
-  { id: "24h", label: "24h" },
-  { id: "7d", label: "7d" },
-  { id: "30d", label: "30d" },
-  { id: "all", label: "All time" },
+const WINDOWS: Array<{ value: OverviewWindow; label: string }> = [
+  { value: "24h", label: "24h" },
+  { value: "7d", label: "7d" },
+  { value: "30d", label: "30d" },
+  { value: "all", label: "All time" },
 ];
 
+type RepoFilter = "all" | "ready" | "unindexed" | "tasks";
+
+function SpendSparkline({
+  points,
+  ceiling,
+  monthlySpend,
+}: {
+  points: DailySpendPoint[];
+  ceiling: number;
+  monthlySpend: number;
+}) {
+  if (!points.length) return null;
+  const vals = points.map((p) => toNumber(p.spend_usd));
+  const maxVal = Math.max(0.01, ...vals);
+  const w = 320;
+  const h = 64;
+  const step = points.length > 1 ? w / (points.length - 1) : w;
+  const coords = vals.map((v, i) => {
+    const x = i * step;
+    const y = h - 6 - (v / maxVal) * (h - 14);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const area = `0,${h} ${coords.join(" ")} ${w},${h}`;
+
+  // Simple 7-day rolling burn rate forecast
+  const recent7 = vals.slice(-7);
+  const avgDaily = recent7.reduce((a, b) => a + b, 0) / Math.max(1, recent7.length);
+  const remaining = Math.max(0, ceiling - monthlySpend);
+  const daysToCeiling = avgDaily > 0.0001 ? Math.ceil(remaining / avgDaily) : null;
+  const now = new Date();
+  const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+  const daysLeftInMonth = Math.max(1, endOfMonth.getDate() - now.getDate());
+  const projectedHit =
+    daysToCeiling != null && daysToCeiling <= daysLeftInMonth
+      ? new Date(now.getTime() + daysToCeiling * 86_400_000)
+      : null;
+
+  return (
+    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="space-y-1">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-fg-muted">
+          <TrendingUp className="h-3.5 w-3.5 text-accent-fg" aria-hidden />
+          30-day daily spend ({fmtUsd(avgDaily)}/day 7d avg)
+        </div>
+        <p className="text-xs text-fg-subtle">
+          {monthlySpend >= ceiling
+            ? "Monthly ceiling reached. New runs and reviews are paused."
+            : projectedHit
+              ? `At current pace, ceiling reached around ${fmtDate(projectedHit)}.`
+              : "At current pace, spend stays within the monthly ceiling."}
+        </p>
+      </div>
+      <div className="shrink-0">
+        <svg
+          viewBox={`0 0 ${w} ${h}`}
+          className="h-14 w-full sm:w-64"
+          role="img"
+          aria-label="30-day daily spend chart"
+        >
+          <polygon points={area} fill="color-mix(in oklab, var(--accent) 16%, transparent)" />
+          <polyline
+            fill="none"
+            stroke="var(--accent)"
+            strokeWidth="2"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            points={coords.join(" ")}
+          />
+        </svg>
+      </div>
+    </div>
+  );
+}
+
+function DeltaPill({ curr, prev }: { curr: number; prev: number | undefined }) {
+  if (prev == null) return null;
+  const delta = pctChange(curr, prev);
+  if (delta == null) return null;
+  const up = delta >= 0;
+  const Icon = up ? ArrowUpRight : ArrowDownRight;
+  return (
+    <span
+      className={`inline-flex items-center gap-0.5 text-xs font-medium tabular ${
+        up ? "text-warning-fg" : "text-success-fg"
+      }`}
+    >
+      <Icon className="h-3.5 w-3.5" aria-hidden />
+      {Math.abs(delta * 100).toFixed(0)}% vs prev
+    </span>
+  );
+}
+
 export function DashboardPage() {
-  const { selectedId } = useAuth();
-  const [data, setData] = useState<InstallationOverview | null>(null);
-  const [windowVal, setWindowVal] = useState<OverviewWindow>("30d");
-  const [repoQuery, setRepoQuery] = useState("");
-  const [repoFilter, setRepoFilter] = useState<"all" | "ready" | "unindexed" | "tasks">("all");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const { selectedId, can } = useAuth();
+  const confirm = useConfirm();
+  const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const load = useCallback(async () => {
-    if (!selectedId) {
-      setData(null);
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      setData(await api.overview(selectedId, windowVal));
-    } catch (err: any) {
-      setError(err?.message || "Failed to load overview");
-    } finally {
-      setLoading(false);
-    }
-  }, [selectedId, windowVal]);
+  const windowVal = (searchParams.get("window") as OverviewWindow) || "30d";
+  const repoQuery = searchParams.get("repo_q") || "";
+  const repoFilter = (searchParams.get("repo_filter") as RepoFilter) || "all";
 
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const setParam = (key: string, val: string, defaultVal = "") => {
+    const next = new URLSearchParams(searchParams);
+    if (!val || val === defaultVal) next.delete(key);
+    else next.set(key, val);
+    setSearchParams(next, { replace: true });
+  };
 
-  async function onReindex(repoId: number) {
-    if (!selectedId) return;
-    setBusyKey(`repo:${repoId}`);
-    try {
-      await api.reindexRepo(selectedId, repoId);
-      await load();
-    } catch (err: any) {
-      setError(err?.message || "Failed to trigger re-index");
-    } finally {
-      setBusyKey(null);
-    }
-  }
+  const overviewQuery = useQuery({
+    queryKey: ["overview", selectedId, windowVal],
+    queryFn: () => api.overview(selectedId!, windowVal),
+    enabled: !!selectedId,
+  });
 
-  async function onReindexPending() {
-    if (!selectedId) return;
-    setBusyKey("reindex-pending");
-    try {
-      await api.reindexPending(selectedId);
-      await load();
-    } catch (err: any) {
-      setError(err?.message || "Failed to trigger pending re-index");
-    } finally {
-      setBusyKey(null);
-    }
-  }
+  const reindexRepo = useMutation({
+    mutationFn: (repoId: number) => api.reindexRepo(selectedId!, repoId),
+    onSuccess: () => {
+      toast.success("Repository re-index queued");
+      void qc.invalidateQueries({ queryKey: ["overview", selectedId] });
+    },
+    onError: (err) => toast.error(getErrorMessage(err, "Failed to queue re-index")),
+  });
 
-  async function onRetryJob(jobId: number) {
-    if (!selectedId) return;
-    setBusyKey(`job:${jobId}`);
-    try {
-      await api.retryJob(selectedId, jobId);
-      await load();
-    } catch (err: any) {
-      setError(err?.message || "Failed to retry job");
-    } finally {
-      setBusyKey(null);
-    }
-  }
+  const reindexPending = useMutation({
+    mutationFn: () => api.reindexPending(selectedId!),
+    onSuccess: (res) => {
+      toast.success(`Queued re-index for ${res.queued} repositories`);
+      void qc.invalidateQueries({ queryKey: ["overview", selectedId] });
+    },
+    onError: (err) => toast.error(getErrorMessage(err, "Failed to queue pending re-index")),
+  });
 
-  async function onRetryAllDead() {
-    if (!selectedId) return;
-    setBusyKey("retry-all-dead");
-    try {
-      await api.retryDeadJobs(selectedId);
-      await load();
-    } catch (err: any) {
-      setError(err?.message || "Failed to retry dead jobs");
-    } finally {
-      setBusyKey(null);
-    }
-  }
+  const retryJob = useMutation({
+    mutationFn: (jobId: number) => api.retryJob(selectedId!, jobId),
+    onSuccess: () => {
+      toast.success("Job re-queued");
+      void qc.invalidateQueries({ queryKey: ["overview", selectedId] });
+    },
+    onError: (err) => toast.error(getErrorMessage(err, "Failed to retry job")),
+  });
+
+  const retryAllDead = useMutation({
+    mutationFn: () => api.retryDeadJobs(selectedId!),
+    onSuccess: (res) => {
+      toast.success(`Re-queued ${res.retried} dead job(s)`);
+      void qc.invalidateQueries({ queryKey: ["overview", selectedId] });
+    },
+    onError: (err) => toast.error(getErrorMessage(err, "Failed to retry dead jobs")),
+  });
+
+  const data = overviewQuery.data;
+  const isAdmin = can("admin");
+  const adminReason = isAdmin ? null : "Requires admin role for this installation";
+
+  const filteredRepos = useMemo(() => {
+    const repos = data?.repositories ?? [];
+    const q = repoQuery.trim().toLowerCase();
+    return repos.filter((r) => {
+      if (q && !r.full_name.toLowerCase().includes(q)) return false;
+      if (repoFilter === "ready") return r.embedding_status === "ready";
+      if (repoFilter === "unindexed") return r.embedding_status !== "ready";
+      if (repoFilter === "tasks") return r.task_enabled;
+      return true;
+    });
+  }, [data?.repositories, repoQuery, repoFilter]);
 
   if (!selectedId) {
     return (
       <EmptyState
+        icon={ShieldCheck}
         title="No installation selected"
-        description="Install the pg-swe-harness GitHub App on an organization or repository to see spend, live runs, and index health."
+        description="Install the GitHub App on an organization or repository to see spend, live runs, and index health."
       />
     );
   }
 
-  if (loading && !data) {
-    return <div className="text-sm text-zinc-400">Loading installation overview...</div>;
-  }
-
-  if (!data) {
+  if (overviewQuery.isLoading && !data) {
     return (
-      <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-300">
-        {error || "Unable to load installation overview"}
+      <div className="space-y-6">
+        <PageHeader title="Overview" description="Loading installation telemetry…" />
+        <SkeletonStatGrid />
+        <SkeletonCard />
       </div>
     );
   }
 
-  const spendVal = Number(data.spend.spend_usd);
-  const ceilVal = Math.max(0.01, Number(data.spend.ceiling_usd));
+  if (overviewQuery.error && !data) {
+    return <QueryError error={overviewQuery.error} onRetry={() => void overviewQuery.refetch()} />;
+  }
+
+  if (!data) return null;
+
+  const spendVal = toNumber(data.spend.spend_usd);
+  const ceilVal = Math.max(0.01, toNumber(data.spend.ceiling_usd));
   const spendPct = Math.min(100, (spendVal / ceilVal) * 100);
-  const spendColor =
-    spendPct >= 95 ? "bg-rose-500" : spendPct >= 75 ? "bg-amber-500" : "bg-emerald-500";
+  const spendBar =
+    spendPct >= 95 ? "bg-danger" : spendPct >= 75 ? "bg-warning" : "bg-success";
 
   const att = data.attention;
   const hasAttention =
@@ -137,109 +266,251 @@ export function DashboardPage() {
     att.failed_reviews > 0 ||
     att.failed_tasks > 0 ||
     att.dead_jobs > 0;
-
   const pendingRepoCount = data.repositories.filter(
     (r) => r.is_active && r.embedding_status !== "ready"
   ).length;
 
-  const filteredRepos = data.repositories.filter((r) => {
-    if (repoQuery.trim() && !r.full_name.toLowerCase().includes(repoQuery.trim().toLowerCase())) {
-      return false;
-    }
-    if (repoFilter === "ready") return r.embedding_status === "ready";
-    if (repoFilter === "unindexed") return r.embedding_status !== "ready";
-    if (repoFilter === "tasks") return r.task_enabled;
-    return true;
-  });
+  const repoColumns: Column<RepositoryInfo>[] = [
+    {
+      id: "name",
+      header: "Repository",
+      sortValue: (r) => r.full_name,
+      cell: (r) => <span className="font-mono font-medium text-fg">{r.full_name}</span>,
+    },
+    {
+      id: "branch",
+      header: "Branch",
+      hideBelow: "md",
+      sortValue: (r) => r.default_branch,
+      cell: (r) => <span className="font-mono text-fg-muted">{r.default_branch}</span>,
+    },
+    {
+      id: "tasks",
+      header: "Tasks",
+      sortValue: (r) => (r.task_enabled ? 1 : 0),
+      cell: (r) => <StatusBadge status={r.task_enabled ? "enabled" : "disabled"} />,
+    },
+    {
+      id: "embedding",
+      header: "Index Status",
+      sortValue: (r) => r.embedding_status,
+      cell: (r) => <StatusBadge status={r.embedding_status} />,
+    },
+    {
+      id: "files",
+      header: "Indexed Files",
+      align: "right",
+      sortValue: (r) => r.indexed_files,
+      cell: (r) => <span className="font-mono text-fg tabular">{fmtNum(r.indexed_files)}</span>,
+    },
+    {
+      id: "model",
+      header: "Embedding Model",
+      hideBelow: "lg",
+      cell: (r) => <span className="font-mono text-xs text-fg-muted">{r.embedding_model}</span>,
+    },
+    {
+      id: "action",
+      header: "Action",
+      align: "right",
+      cell: (r) => (
+        <StopRowClick>
+          <Button
+            size="xs"
+            icon={RefreshCw}
+            loading={reindexRepo.isPending && reindexRepo.variables === r.id}
+            disabled={!r.is_active}
+            disabledReason={!r.is_active ? "Repository is inactive" : adminReason}
+            onClick={() => reindexRepo.mutate(r.id)}
+          >
+            Re-index
+          </Button>
+        </StopRowClick>
+      ),
+    },
+  ];
+
+  const deadJobColumns: Column<DeadJob>[] = [
+    {
+      id: "id",
+      header: "ID",
+      sortValue: (j) => j.id,
+      cell: (j) => <span className="font-mono text-fg-muted">#{j.id}</span>,
+    },
+    {
+      id: "kind",
+      header: "Kind",
+      sortValue: (j) => j.kind,
+      cell: (j) => <Badge mono>{j.kind}</Badge>,
+    },
+    {
+      id: "attempts",
+      header: "Attempts",
+      cell: (j) => (
+        <span className="font-mono text-fg-muted tabular">
+          {j.attempts}/{j.max_attempts}
+        </span>
+      ),
+    },
+    {
+      id: "error",
+      header: "Last Error",
+      cell: (j) => (
+        <Tooltip content={j.last_error}>
+          <span className="block max-w-md truncate font-mono text-xs text-danger-fg">
+            {j.last_error || "—"}
+          </span>
+        </Tooltip>
+      ),
+    },
+    {
+      id: "finished",
+      header: "Finished",
+      hideBelow: "md",
+      sortValue: (j) => j.finished_at ?? "",
+      cell: (j) => <Timestamp iso={j.finished_at} className="text-fg-muted" />,
+    },
+    {
+      id: "action",
+      header: "Action",
+      align: "right",
+      cell: (j) => (
+        <Button
+          size="xs"
+          icon={RotateCcw}
+          loading={retryJob.isPending && retryJob.variables === j.id}
+          disabledReason={adminReason}
+          onClick={() => retryJob.mutate(j.id)}
+        >
+          Retry
+        </Button>
+      ),
+    },
+  ];
+
+  const onExportRepos = () => {
+    exportCsv(`${data.installation.account_login}-repositories`, filteredRepos, [
+      { header: "repository", value: (r) => r.full_name },
+      { header: "default_branch", value: (r) => r.default_branch },
+      { header: "active", value: (r) => r.is_active },
+      { header: "tasks_enabled", value: (r) => r.task_enabled },
+      { header: "embedding_status", value: (r) => r.embedding_status },
+      { header: "indexed_files", value: (r) => r.indexed_files },
+      { header: "embedding_model", value: (r) => r.embedding_model },
+    ]);
+    toast.success("Exported repositories CSV");
+  };
+
+  const onExportDeadJobs = () => {
+    exportCsv(`${data.installation.account_login}-dead-jobs`, data.dead_jobs, [
+      { header: "id", value: (j) => j.id },
+      { header: "kind", value: (j) => j.kind },
+      { header: "attempts", value: (j) => j.attempts },
+      { header: "max_attempts", value: (j) => j.max_attempts },
+      { header: "last_error", value: (j) => j.last_error },
+      { header: "finished_at", value: (j) => j.finished_at },
+    ]);
+    toast.success("Exported dead jobs CSV");
+  };
+
+  const handleRetryAllDead = async () => {
+    const ok = await confirm({
+      title: `Retry all ${data.queue.dead} dead job(s)?`,
+      description:
+        "All dead jobs for this installation will be re-queued from attempt 0. Ensure the underlying cause is resolved first.",
+      confirmLabel: "Retry all dead jobs",
+      tone: "warning",
+    });
+    if (ok) retryAllDead.mutate();
+  };
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-zinc-100">
-            {data.installation.account_login}
-          </h1>
-          <p className="text-xs text-zinc-400">
-            Monthly spend, token telemetry ({windowVal}), code index status, and queue health
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <div className="flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-xs">
-            {WINDOWS.map((w) => (
-              <button
-                key={w.id}
-                onClick={() => setWindowVal(w.id)}
-                className={`rounded-md px-2.5 py-1 font-medium transition ${
-                  windowVal === w.id
-                    ? "bg-zinc-800 text-zinc-100"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                {w.label}
-              </button>
-            ))}
-          </div>
-          <button
-            onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        title={data.installation.account_login}
+        description={`Monthly spend, token telemetry (${windowVal}), code index status, and queue health`}
+        meta={<StatusBadge status={data.effective.review_mode} />}
+        actions={
+          <>
+            <SegmentedControl
+              aria-label="Telemetry time window"
+              value={windowVal}
+              onChange={(v) => setParam("window", v, "30d")}
+              options={WINDOWS}
+            />
+            <Button
+              icon={RefreshCw}
+              loading={overviewQuery.isFetching}
+              onClick={() => void overviewQuery.refetch()}
+            >
+              Refresh
+            </Button>
+          </>
+        }
+      />
 
-      {error && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-300">
-          {error}
-        </div>
+      {overviewQuery.error && (
+        <Banner tone="danger" title="Refresh error">
+          {getErrorMessage(overviewQuery.error)}
+        </Banner>
       )}
 
-      {/* Needs Attention Triage Strip */}
       {hasAttention && (
-        <div className="grid grid-cols-1 gap-3 rounded-xl border border-amber-500/25 bg-amber-500/5 p-3.5 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 rounded-xl border border-warning/30 bg-warning/8 p-3.5 sm:grid-cols-2 lg:grid-cols-4">
           <Link
             to="/tasks?status=running"
-            className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-xs hover:border-sky-500/40"
+            className="flex items-center justify-between rounded-lg border border-border bg-surface px-3.5 py-2.5 text-[13px] transition-colors hover:border-info/50"
           >
-            <span className="text-zinc-300">Active Sandboxes</span>
-            <span className="font-mono font-semibold text-sky-300">{att.active_sandboxes}</span>
+            <span className="text-fg-muted">Active Sandboxes</span>
+            <span className="font-mono font-semibold text-info-fg tabular">
+              {att.active_sandboxes}
+            </span>
           </Link>
           <Link
             to="/reviews?status=failed"
-            className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-xs hover:border-rose-500/40"
+            className="flex items-center justify-between rounded-lg border border-border bg-surface px-3.5 py-2.5 text-[13px] transition-colors hover:border-danger/50"
           >
-            <span className="flex items-center gap-1.5 text-zinc-300">
-              {att.failed_reviews > 0 && <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />}
+            <span className="flex items-center gap-1.5 text-fg-muted">
+              {att.failed_reviews > 0 && (
+                <AlertTriangle className="h-3.5 w-3.5 text-danger-fg" aria-hidden />
+              )}
               Failed PR Reviews
             </span>
             <span
-              className={`font-mono font-semibold ${att.failed_reviews > 0 ? "text-rose-300" : "text-zinc-400"}`}
+              className={`font-mono font-semibold tabular ${
+                att.failed_reviews > 0 ? "text-danger-fg" : "text-fg-subtle"
+              }`}
             >
               {att.failed_reviews}
             </span>
           </Link>
           <Link
             to="/tasks?status=failed"
-            className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-xs hover:border-rose-500/40"
+            className="flex items-center justify-between rounded-lg border border-border bg-surface px-3.5 py-2.5 text-[13px] transition-colors hover:border-danger/50"
           >
-            <span className="flex items-center gap-1.5 text-zinc-300">
-              {att.failed_tasks > 0 && <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />}
+            <span className="flex items-center gap-1.5 text-fg-muted">
+              {att.failed_tasks > 0 && (
+                <AlertTriangle className="h-3.5 w-3.5 text-danger-fg" aria-hidden />
+              )}
               Failed / Exhausted Tasks
             </span>
             <span
-              className={`font-mono font-semibold ${att.failed_tasks > 0 ? "text-rose-300" : "text-zinc-400"}`}
+              className={`font-mono font-semibold tabular ${
+                att.failed_tasks > 0 ? "text-danger-fg" : "text-fg-subtle"
+              }`}
             >
               {att.failed_tasks}
             </span>
           </Link>
           <a
             href="#dead-jobs"
-            className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-xs hover:border-rose-500/40"
+            className="flex items-center justify-between rounded-lg border border-border bg-surface px-3.5 py-2.5 text-[13px] transition-colors hover:border-danger/50"
           >
-            <span className="text-zinc-300">Dead Jobs</span>
+            <span className="text-fg-muted">Dead Jobs</span>
             <span
-              className={`font-mono font-semibold ${att.dead_jobs > 0 ? "text-rose-300" : "text-zinc-400"}`}
+              className={`font-mono font-semibold tabular ${
+                att.dead_jobs > 0 ? "text-danger-fg" : "text-fg-subtle"
+              }`}
             >
               {att.dead_jobs}
             </span>
@@ -248,260 +519,222 @@ export function DashboardPage() {
       )}
 
       {/* Top KPI Cards */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-4">
-          <div className="flex items-center justify-between text-xs text-zinc-400">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <Card className="p-5">
+          <div className="flex items-center justify-between text-xs font-medium text-fg-muted">
             <span>Monthly Spend</span>
             {data.spend.over_ceiling && <StatusBadge status="budget_exceeded" />}
           </div>
-          <div className="mt-2 font-mono text-xl font-semibold text-zinc-100 tabular-nums">
+          <div className="mt-2 font-mono text-2xl font-semibold text-fg tabular">
             {fmtUsd(data.spend.spend_usd)}{" "}
-            <span className="text-xs font-normal text-zinc-400">
+            <span className="text-xs font-normal text-fg-subtle">
               / {fmtUsd(data.spend.ceiling_usd)}
             </span>
           </div>
-          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
-            <div className={`h-full ${spendColor}`} style={{ width: `${spendPct}%` }} />
+          <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-surface-3">
+            <div className={`h-full transition-all ${spendBar}`} style={{ width: `${spendPct}%` }} />
           </div>
-        </div>
+          {data.previous_period && (
+            <div className="mt-2 flex items-center justify-between text-xs text-fg-subtle">
+              <span>Window spend</span>
+              <DeltaPill
+                curr={toNumber(data.tasks.total_cost_usd) + toNumber(data.reviews.total_cost_usd)}
+                prev={toNumber(data.previous_period.spend_usd)}
+              />
+            </div>
+          )}
+        </Card>
 
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-4">
-          <div className="text-xs text-zinc-400">Cost per PR & Task ({windowVal})</div>
-          <div className="mt-2 font-mono text-xl font-semibold text-zinc-100 tabular-nums">
-            {fmtUsd(data.tasks.avg_cost_per_task_usd, 3)}{" "}
-            <span className="text-xs font-normal text-zinc-400">/ task</span>
+        <Link
+          to="/tasks"
+          className="block rounded-xl border border-border bg-surface p-5 shadow-card transition-colors hover:border-border-strong"
+        >
+          <div className="flex items-center justify-between text-xs font-medium text-fg-muted">
+            <span>Cost per Task & PR ({windowVal})</span>
+            {data.previous_period && (
+              <DeltaPill curr={data.tasks.total_tasks} prev={data.previous_period.tasks_count} />
+            )}
           </div>
-          <div className="mt-1 font-mono text-xs text-zinc-400">
+          <div className="mt-2 font-mono text-2xl font-semibold text-fg tabular">
+            {fmtUsd(data.tasks.avg_cost_per_task_usd, 3)}{" "}
+            <span className="text-xs font-normal text-fg-subtle">/ task</span>
+          </div>
+          <div className="mt-2 font-mono text-xs text-fg-muted tabular">
             {fmtUsd(data.reviews.avg_cost_per_review_usd, 3)} / review ·{" "}
             {fmtNum(data.reviews.total_reviews)} reviews · {fmtNum(data.tasks.total_tasks)} tasks
           </div>
-        </div>
+        </Link>
 
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-4">
-          <div className="text-xs text-zinc-400">Prompt-Cache Hit Rate</div>
-          <div className="mt-2 font-mono text-xl font-semibold text-emerald-300 tabular-nums">
+        <Card className="p-5">
+          <div className="text-xs font-medium text-fg-muted">Prompt-Cache Hit Rate</div>
+          <div className="mt-2 font-mono text-2xl font-semibold text-success-fg tabular">
             {fmtPct(data.spend.cache_hit_rate)}
           </div>
-          <div className="mt-1 font-mono text-xs text-zinc-400">
+          <div className="mt-2 font-mono text-xs text-fg-muted tabular">
             Runs ({windowVal}): {fmtPct(data.tasks.runs.cache_hit_rate)} ·{" "}
-            {fmtNum(data.tasks.runs.calls)} LLM calls
+            {fmtNum(data.tasks.runs.calls)} calls
           </div>
-        </div>
+        </Card>
 
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-4">
-          <div className="text-xs text-zinc-400">Queue & Sandboxes</div>
-          <div className="mt-2 font-mono text-xl font-semibold text-zinc-100 tabular-nums">
+        <Link
+          to="/tasks?status=running"
+          className="block rounded-xl border border-border bg-surface p-5 shadow-card transition-colors hover:border-border-strong"
+        >
+          <div className="text-xs font-medium text-fg-muted">Queue & Sandboxes</div>
+          <div className="mt-2 font-mono text-2xl font-semibold text-fg tabular">
             {data.tasks.runs.active_sandboxes}{" "}
-            <span className="text-xs font-normal text-zinc-400">active sandboxes</span>
+            <span className="text-xs font-normal text-fg-subtle">active sandboxes</span>
           </div>
-          <div className="mt-1 font-mono text-xs text-zinc-400">
+          <div className="mt-2 font-mono text-xs text-fg-muted tabular">
             Pending: {data.queue.pending} · Running: {data.queue.running} · Dead:{" "}
-            <span className={data.queue.dead > 0 ? "text-rose-400" : "text-zinc-400"}>
+            <span className={data.queue.dead > 0 ? "font-semibold text-danger-fg" : ""}>
               {data.queue.dead}
             </span>
           </div>
-        </div>
+        </Link>
       </div>
+
+      {/* 30-day Spend Trend & Forecast */}
+      {data.daily_spend && data.daily_spend.length > 0 && (
+        <Card className="p-5">
+          <SpendSparkline
+            points={data.daily_spend}
+            ceiling={ceilVal}
+            monthlySpend={spendVal}
+          />
+        </Card>
+      )}
 
       {/* Token Breakdown */}
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-semibold text-zinc-100">
-              Task Run Token Breakdown ({windowVal})
-            </h2>
-            <p className="text-xs text-zinc-400">
-              Uncached vs cached input, visible vs thinking output, and monthly embedding usage
-            </p>
-          </div>
-          <div className="font-mono text-xs text-zinc-400">
-            Monthly embeddings: {fmtNum(data.spend.embedding_tokens)}
-          </div>
-        </div>
-        <TokenBreakdownBar
-          uncachedInput={data.tasks.runs.uncached_input_tokens}
-          cachedInput={data.tasks.runs.cached_input_tokens}
-          visibleOutput={data.tasks.runs.visible_output_tokens}
-          thinking={data.tasks.runs.thinking_tokens}
-          embedding={data.spend.embedding_tokens}
-          calls={data.tasks.runs.calls}
-          cacheHitRate={data.tasks.runs.cache_hit_rate}
+      <Card>
+        <CardHeader
+          title={`Task Run Token Breakdown (${windowVal})`}
+          description="Uncached vs cached input, visible vs thinking output, and monthly embedding usage"
+          actions={
+            <Tooltip content={fmtNum(data.spend.embedding_tokens)}>
+              <span className="font-mono text-xs text-fg-muted" tabIndex={0}>
+                Monthly embeddings: {fmtCompact(data.spend.embedding_tokens)}
+              </span>
+            </Tooltip>
+          }
         />
-      </div>
+        <CardBody>
+          <TokenBreakdownBar
+            uncachedInput={data.tasks.runs.uncached_input_tokens}
+            cachedInput={data.tasks.runs.cached_input_tokens}
+            visibleOutput={data.tasks.runs.visible_output_tokens}
+            thinking={data.tasks.runs.thinking_tokens}
+            embedding={data.spend.embedding_tokens}
+            calls={data.tasks.runs.calls}
+            cacheHitRate={data.tasks.runs.cache_hit_rate}
+          />
+        </CardBody>
+      </Card>
 
       {/* Code Index Status */}
-      <div className="rounded-xl border border-zinc-800 bg-zinc-900">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 px-5 py-3.5">
-          <div>
-            <h2 className="text-sm font-semibold text-zinc-100">
-              Repositories & Code Index ({filteredRepos.length}/{data.repositories.length})
-            </h2>
-            <p className="text-xs text-zinc-400">
-              Code memory embeddings used for PR reviews and task Related Files context
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              value={repoQuery}
-              onChange={(e) => setRepoQuery(e.target.value)}
-              placeholder="Search repo..."
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
-            />
-            <select
-              value={repoFilter}
-              onChange={(e) => setRepoFilter(e.target.value as any)}
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
-            >
-              <option value="all">All repos</option>
-              <option value="ready">Indexed (ready)</option>
-              <option value="unindexed">Unindexed / pending</option>
-              <option value="tasks">Tasks enabled</option>
-            </select>
-            {pendingRepoCount > 0 && (
-              <button
-                onClick={() => void onReindexPending()}
-                disabled={busyKey === "reindex-pending"}
-                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+      <Card>
+        <CardHeader
+          title={`Repositories & Code Index (${filteredRepos.length}/${data.repositories.length})`}
+          description="Code memory embeddings used for PR reviews and task Related Files context"
+          actions={
+            <>
+              <SearchInput
+                value={repoQuery}
+                onChange={(v) => setParam("repo_q", v)}
+                placeholder="Search repo…"
+              />
+              <Select
+                controlSize="sm"
+                aria-label="Filter repositories"
+                value={repoFilter}
+                onChange={(e) => setParam("repo_filter", e.target.value, "all")}
+                className="w-44"
               >
-                <RefreshCw
-                  className={`h-3 w-3 ${busyKey === "reindex-pending" ? "animate-spin" : ""}`}
-                />
-                Re-index Pending ({pendingRepoCount})
-              </button>
-            )}
-          </div>
-        </div>
-        <div className="max-h-96 overflow-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 bg-zinc-950 text-zinc-400">
-              <tr>
-                <th className="px-5 py-2.5 font-medium">Repository</th>
-                <th className="px-4 py-2.5 font-medium">Branch</th>
-                <th className="px-4 py-2.5 font-medium">Tasks</th>
-                <th className="px-4 py-2.5 font-medium">Index Status</th>
-                <th className="px-4 py-2.5 font-medium">Indexed Files</th>
-                <th className="px-4 py-2.5 font-medium">Embedding Model</th>
-                <th className="px-5 py-2.5 text-right font-medium">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-800">
-              {filteredRepos.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="px-5 py-6 text-center text-zinc-500">
-                    No repositories match the current filter.
-                  </td>
-                </tr>
-              ) : (
-                filteredRepos.map((repo) => (
-                  <tr key={repo.id} className="hover:bg-zinc-800/30">
-                    <td className="px-5 py-3 font-mono font-medium text-zinc-200">
-                      {repo.full_name}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-zinc-400">{repo.default_branch}</td>
-                    <td className="px-4 py-3">
-                      <StatusBadge status={repo.task_enabled ? "active" : "deprecated"} />
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusBadge status={repo.embedding_status} />
-                    </td>
-                    <td className="px-4 py-3 font-mono text-zinc-300 tabular-nums">
-                      {fmtNum(repo.indexed_files)}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-zinc-400">{repo.embedding_model}</td>
-                    <td className="px-5 py-3 text-right">
-                      <button
-                        onClick={() => void onReindex(repo.id)}
-                        disabled={!repo.is_active || busyKey === `repo:${repo.id}`}
-                        className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-                      >
-                        <RefreshCw
-                          className={`h-3 w-3 ${busyKey === `repo:${repo.id}` ? "animate-spin" : ""}`}
-                        />
-                        Re-index
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                <option value="all">All repos</option>
+                <option value="ready">Indexed (ready)</option>
+                <option value="unindexed">Unindexed / pending</option>
+                <option value="tasks">Tasks enabled</option>
+              </Select>
+              {pendingRepoCount > 0 && (
+                <Button
+                  size="sm"
+                  icon={RefreshCw}
+                  loading={reindexPending.isPending}
+                  disabledReason={adminReason}
+                  onClick={() => reindexPending.mutate()}
+                >
+                  Re-index Pending ({pendingRepoCount})
+                </Button>
               )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+              <Button size="sm" icon={Download} onClick={onExportRepos} disabled={!filteredRepos.length}>
+                CSV
+              </Button>
+            </>
+          }
+        />
+        <DataTable
+          caption="Repositories and code index status"
+          rows={filteredRepos}
+          columns={repoColumns}
+          rowKey={(r) => r.id}
+          maxHeight="24rem"
+          empty={
+            <EmptyState
+              compact
+              title="No repositories match"
+              description="Adjust your search or status filter to see repositories."
+            />
+          }
+        />
+      </Card>
 
       {/* Dead Jobs */}
-      <div id="dead-jobs" className="rounded-xl border border-zinc-800 bg-zinc-900">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-5 py-3.5">
-          <div>
-            <h2 className="text-sm font-semibold text-zinc-100">Dead Jobs</h2>
-            <p className="text-xs text-zinc-400">
-              Jobs that exhausted retries; retry individually or in bulk after fixing the root cause
-            </p>
-          </div>
-          <div className="flex items-center gap-3">
-            <span className="font-mono text-xs text-zinc-400">
-              {data.queue.dead} total ({data.dead_jobs.length} shown)
-            </span>
-            {data.queue.dead > 0 && (
-              <button
-                onClick={() => void onRetryAllDead()}
-                disabled={busyKey === "retry-all-dead"}
-                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
-              >
-                <RotateCcw className="h-3 w-3" />
-                Retry All Dead
-              </button>
-            )}
-          </div>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-zinc-950/60 text-zinc-400">
-              <tr>
-                <th className="px-5 py-2.5 font-medium">ID</th>
-                <th className="px-4 py-2.5 font-medium">Kind</th>
-                <th className="px-4 py-2.5 font-medium">Attempts</th>
-                <th className="px-4 py-2.5 font-medium">Last Error</th>
-                <th className="px-4 py-2.5 font-medium">Finished</th>
-                <th className="px-5 py-2.5 text-right font-medium">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-800">
-              {data.dead_jobs.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-5 py-6 text-center text-zinc-500">
-                    No dead jobs. Queue is healthy.
-                  </td>
-                </tr>
-              ) : (
-                data.dead_jobs.map((job) => (
-                  <tr key={job.id} className="hover:bg-zinc-800/30">
-                    <td className="px-5 py-3 font-mono text-zinc-300">#{job.id}</td>
-                    <td className="px-4 py-3 font-mono text-zinc-200">{job.kind}</td>
-                    <td className="px-4 py-3 font-mono text-zinc-400">
-                      {job.attempts}/{job.max_attempts}
-                    </td>
-                    <td className="max-w-md truncate px-4 py-3 font-mono text-rose-300">
-                      {job.last_error || "—"}
-                    </td>
-                    <td className="px-4 py-3 text-zinc-400">{fmtRelative(job.finished_at)}</td>
-                    <td className="px-5 py-3 text-right">
-                      <button
-                        onClick={() => void onRetryJob(job.id)}
-                        disabled={busyKey === `job:${job.id}`}
-                        className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        Retry
-                      </button>
-                    </td>
-                  </tr>
-                ))
+      <Card id="dead-jobs">
+        <CardHeader
+          title="Dead Jobs"
+          description="Jobs that exhausted retries; retry individually or in bulk after fixing the root cause"
+          actions={
+            <>
+              <span className="font-mono text-xs text-fg-muted">
+                {data.queue.dead} total ({data.dead_jobs.length} shown)
+              </span>
+              {data.queue.dead > 0 && (
+                <Button
+                  size="sm"
+                  variant="danger-soft"
+                  icon={RotateCcw}
+                  loading={retryAllDead.isPending}
+                  disabledReason={adminReason}
+                  onClick={() => void handleRetryAllDead()}
+                >
+                  Retry All Dead
+                </Button>
               )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+              <Button
+                size="sm"
+                icon={Download}
+                onClick={onExportDeadJobs}
+                disabled={!data.dead_jobs.length}
+              >
+                CSV
+              </Button>
+            </>
+          }
+        />
+        <DataTable
+          caption="Dead queue jobs"
+          rows={data.dead_jobs}
+          columns={deadJobColumns}
+          rowKey={(j) => j.id}
+          empty={
+            <EmptyState
+              compact
+              title="No dead jobs"
+              description="The job queue is healthy with zero exhausted retries."
+            />
+          }
+        />
+      </Card>
     </div>
   );
 }

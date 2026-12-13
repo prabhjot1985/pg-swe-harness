@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
@@ -47,6 +48,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.task_broadcaster = broadcaster
     app.state.oauth_http_client = None
     app.state.github_app = None  # mints read-only tokens for sandboxes (task-runs/git-token)
+
+    @app.middleware("http")
+    async def attach_request_id(request: Request, call_next) -> Response:
+        req_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+        request.state.request_id = req_id
+        response = await call_next(request)
+        response.headers.setdefault("X-Request-Id", req_id)
+        return response
     if settings.github_app_id and settings.github_private_key_path:
         from pathlib import Path
 
