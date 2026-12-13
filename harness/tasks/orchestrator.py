@@ -167,7 +167,8 @@ async def _feedback(gh, repo: str, items: list[dict], pr_number: int | None) -> 
 async def _context(ctx, task: dict, spec, ts) -> tuple[list[CodeNeighbor], WikiGuardrailsPayload]:
     """Code Agent task read path (code-agent §3A) and Wiki Agent lookup (§4)."""
     iid = task["installation_id"]
-    agent = tenant_settings.agent_settings(ctx.settings, task["install_settings"])
+    agent = tenant_settings.agent_settings(
+        ctx.settings, task["install_settings"], repo_full_name=task["full_name"])
     llm = ctx.metered(iid)
     repo = RepoRef(installation_id=iid, repo_id=task["repo_id"], full_name=task["full_name"],
                    default_branch=task["default_branch"],
@@ -302,6 +303,51 @@ async def handle_task_start(ctx) -> None:
             "SELECT file_path FROM agent_code_embeddings WHERE installation_id = %s AND"
             " repo_id = %s", (iid, task["repo_id"]))
         known = {r["file_path"] for r in await cur.fetchall()}
+        embeddings_warning: str | None = None
+        embeddings_meta: dict[str, Any] | None = None
+        if not known or task["embedding_status"] != "ready":
+            cur = await conn.execute(
+                "SELECT status, count(*) AS n FROM jobs"
+                " WHERE installation_id = %s AND kind = 'repo_backfill' AND serial_key = %s"
+                " GROUP BY status",
+                (iid, f"code:{task['repo_id']}"))
+            job_counts = {r["status"]: int(r["n"]) for r in await cur.fetchall()}
+            dead_backfills = job_counts.get("dead", 0)
+            active_backfills = job_counts.get("pending", 0) + job_counts.get("running", 0)
+            if not known:
+                embeddings_warning = (
+                    f"agent_code_embeddings is empty for {task['full_name']} "
+                    f"(embedding_status={task['embedding_status']}, "
+                    f"dead_backfills={dead_backfills}, active_backfills={active_backfills}); "
+                    f"{RUNNERS[ts.runner]} will omit Related files hints — retry or run "
+                    f"repo_backfill"
+                )
+            else:
+                embeddings_warning = (
+                    f"code index for {task['full_name']} is {task['embedding_status']} "
+                    f"(not ready; {len(known)} indexed files); semantic Related files hints "
+                    f"are skipped until repo_backfill completes"
+                )
+            embeddings_meta = {
+                "warning": "code_embeddings_not_ready",
+                "embeddings_count": len(known),
+                "embedding_status": task["embedding_status"],
+                "dead_backfills": dead_backfills,
+                "active_backfills": active_backfills,
+            }
+            log.warning(
+                "task starting without ready code embeddings",
+                extra={
+                    "task_id": task["id"],
+                    "installation_id": iid,
+                    "repo_id": task["repo_id"],
+                    "repo": task["full_name"],
+                    "embedding_status": task["embedding_status"],
+                    "embeddings_count": len(known),
+                    "dead_backfills": dead_backfills,
+                    "active_backfills": active_backfills,
+                },
+            )
     spec = await src.fetch_spec(base_branch=base_branch, ts=ts,
                                 bot_login=services.bot_login, known_paths=known)
     config = parse_config(await gh.file_at(task["full_name"], CONFIG_PATH, base_sha))
@@ -372,6 +418,13 @@ async def handle_task_start(ctx) -> None:
              f"Queued run (runner={runner}, model={ts.model}, trigger={trigger})",
              Jsonb({"runner": runner, "model": ts.model, "trigger": trigger})),
         )
+        if embeddings_warning is not None:
+            await conn.execute(
+                "INSERT INTO task_run_events (installation_id, task_id, run_id, kind, phase,"
+                " message, meta) VALUES (%s, %s, %s, 'status', 'starting', %s, %s)",
+                (iid, task["id"], run_id, f"Warning: {embeddings_warning}"[:500],
+                 Jsonb(embeddings_meta or {})),
+            )
         await conn.execute(
             "UPDATE tasks SET status = 'running', spec = %s, pending_feedback = '[]',"
             " last_error = NULL, updated_at = now() WHERE id = %s",

@@ -420,3 +420,59 @@ async def test_operator_task_endpoints(client, conn, world):
     assert r.json()["outcome"] == "task:cancelled"
     r = await client.post("/admin/tasks/1/cancel?installation_id=1", headers=ADMIN)
     assert r.json()["outcome"] == "cancel:noop"
+
+
+async def test_pre_task_warns_when_embeddings_empty_and_clears_after_backfill(
+    client, conn, world, caplog
+):
+    await setup_tenant(client)
+    # Simulate dead backfill from initial installation so agent_code_embeddings is empty.
+    await conn.execute(
+        "UPDATE jobs SET status = 'dead', last_error = 'boom' WHERE kind = 'repo_backfill'"
+    )
+    await conn.commit()
+
+    await send(client, issue_event("labeled"), event="issues", delivery="d-empty")
+    with caplog.at_level("WARNING", logger="harness.tasks.orchestrator"):
+        await run_jobs(world, conn, "task_start")
+    assert any("agent_code_embeddings is empty" in r.message or
+               "without ready code embeddings" in r.message for r in caplog.records)
+    warnings = await rows(
+        conn,
+        "SELECT message, meta FROM task_run_events"
+        " WHERE meta->>'warning' = 'code_embeddings_not_ready'",
+    )
+    assert len(warnings) == 1
+    assert "agent_code_embeddings is empty" in warnings[0]["message"]
+    assert warnings[0]["meta"]["dead_backfills"] == 1
+    run1_id, tok1 = launched(world)
+    spec1 = (await callback(client, run1_id, tok1, "started")).json()
+    assert "### Related files" not in spec1["instructions_section"]
+
+    # Retry the dead backfill job, run it, then start a second task and verify Related files.
+    retried = await client.post("/admin/jobs/retry-dead?kind=repo_backfill", headers=ADMIN)
+    assert retried.status_code == 200 and retried.json()["retried"] == 1
+    await run_jobs(world, conn, "repo_backfill")
+    embedded = await rows(conn, "SELECT file_path FROM agent_code_embeddings")
+    assert len(embedded) > 0
+
+    await client.post("/admin/tasks/1/cancel?installation_id=1", headers=ADMIN)
+    world["gh"].issues[(REPO, 13)] = {
+        "number": 13, "title": "Fix total helper", "state": "open",
+        "user": {"login": "reporter"}, "labels": [],
+        "body": "See app.py for details.",
+    }
+    ev2 = issue_event("labeled")
+    ev2["issue"] = {"number": 13, "title": "Fix total helper", "body": "See app.py.",
+                    "html_url": "https://github.com/acme/widgets/issues/13"}
+    await send(client, ev2, event="issues", delivery="d-ready")
+    await run_jobs(world, conn, "task_start")
+    warnings_after = await rows(
+        conn,
+        "SELECT id FROM task_run_events WHERE meta->>'warning' = 'code_embeddings_not_ready'",
+    )
+    assert len(warnings_after) == 1  # no new warning for task 2
+    run2_id, tok2 = launched(world)
+    spec2 = (await callback(client, run2_id, tok2, "started")).json()
+    assert "### Related files" in spec2["instructions_section"]
+    assert "`app.py`" in spec2["instructions_section"]

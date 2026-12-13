@@ -33,7 +33,8 @@ Agent / Eval ──► Metered(settings, chat_model, embedder, pool, installatio
 ## Configuration & CLI (`config.py`, `tenant_settings.py`, `cli.py`)
 
 - **`Settings` (`HARNESS_*`):**
-  - `_drop_blank_overrides` ignores empty strings (`""`) passed by Docker Compose `${VAR:-}`.
-  - `_apply_provider_defaults` switches unset `review_model`, `summary_model`, `agent_runner`, `agent_model`, and `embedding_model` to Gemini or OpenAI Codex defaults when `HARNESS_LLM_PROVIDER` is `gemini` or `openai`, while preserving explicit overrides (such as `gemini-4-neon` / `gemini-4-hydrogen` or `gpt-5.1-codex-max`).
+  - `env_ignore_empty=True` and `_drop_blank_overrides` ignore empty strings (`""`) passed by Docker Compose `${VAR:-}`.
+  - `HARNESS_PRICING` partial JSON overrides merge onto `default_pricing()` so calibrating a single model never drops built-in defaults.
+  - `_apply_provider_defaults` switches unset `review_model`, `summary_model`, `agent_runner`, `agent_model`, and `embedding_model` to workload-split Gemini (`gemini-4-neon` review / `gemini-4-hydrogen` runner / `gemini-3.5-flash-lite` summary) or OpenAI Codex (`gpt-5.3-codex` review / `gpt-5.1-codex-mini` runner & summary) defaults when `HARNESS_LLM_PROVIDER` is `gemini` or `openai`, while preserving explicit overrides (such as `gemini-3.8-flash` / `gemini-4-hydrogen` or `gpt-5.1-codex-max`).
 - **`tenant_settings.py`:** Resolves `AgentSettings` and `TaskSettings`, capping tenant-supplied budgets, token limits, file/line limits, and sandbox sizes so overrides can only tighten deployment defaults.
 - **`harness` CLI (`cli.py`):** Exposes `migrate`, `api`, `worker`, `gateway`, `egress-proxy`, `doctor github`, and `eval {run,gate,promote,tasks,mine}`.

@@ -30,7 +30,7 @@ Container starts as root (env: HARNESS_RUN_ID, HARNESS_RUN_TOKEN, HARNESS_CALLBA
   - `SAFE_PATH` includes `/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, and `clean_env` forwards `PROXY_VARS` (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`) and `TOOLCHAIN_VARS` (`GOROOT`, `RUSTUP_HOME`, `CARGO_HOME`).
   - When dropping privileges to a `pwd.struct_passwd` user (`agent` uid `1001` or `verify` uid `1002`), `clean_env` sets `CARGO_HOME = <user.pw_dir>/.cargo` so `agent` and `verify` never collide on Cargo registry file permissions.
   - `_heartbeat` posts `POST /task-runs/{id}/heartbeat` every `60 s`; a `409` / `401` / `403` / `404` / `410` response raises `Cancelled` and kills the active runner subprocess.
-  - `WELL_KNOWN_TESTS` auto-detects `npm test`, `python -m pytest -q`, `go test ./...`, `cargo test`, and `mvn -q test` when `.agentharness/config.yml` omits `test_commands`.
+  - `WELL_KNOWN_TESTS` auto-detects `npm test`, `python -m pytest -q`, `go test ./...`, `cargo test --quiet`, and `mvn -q test` when `.agentharness/config.yml` omits `test_commands`.
   - Supports `--offline DIR` for `harness eval tasks` (`Offline` reads `DIR/spec.json` and writes `DIR/result.json` + `DIR/patch.bundle`).
 - **Runner adapters (`harness/sandbox/runners.py`):**
   - `ClaudeCode` (`claude-code`, `CLAUDE.md`): `claude -p ... --output-format stream-json --verbose --max-turns N --model M --dangerously-skip-permissions` (`--continue` on retry), sets `ANTHROPIC_BASE_URL=<gateway>/anthropic`.

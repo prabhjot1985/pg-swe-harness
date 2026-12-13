@@ -302,7 +302,8 @@ async def handle_code_memory(ctx: JobContext) -> None:
         return
     row, gh = pre
     iid = ctx.job.installation_id
-    agent = tenant_settings.agent_settings(ctx.settings, row["settings"])
+    agent = tenant_settings.agent_settings(
+        ctx.settings, row["settings"], repo_full_name=row["full_name"])
     ref, llm = _repo_ref(iid, row), ctx.metered(iid)
     done = set(ctx.job.payload.get("done", []))
     ws = await ctx.services.open_workspace(gh, row["full_name"])
@@ -332,7 +333,8 @@ async def handle_backfill(ctx: JobContext) -> None:
         return
     row, gh = pre
     iid = ctx.job.installation_id
-    agent = tenant_settings.agent_settings(ctx.settings, row["settings"])
+    agent = tenant_settings.agent_settings(
+        ctx.settings, row["settings"], repo_full_name=row["full_name"])
     ws = await ctx.services.open_workspace(gh, row["full_name"])
     try:
         await code_agent.backfill(
@@ -377,7 +379,8 @@ async def handle_wiki_memory(ctx: JobContext) -> None:
         return
     row, gh = pre
     iid = ctx.job.installation_id
-    agent = tenant_settings.agent_settings(ctx.settings, row["settings"])
+    agent = tenant_settings.agent_settings(
+        ctx.settings, row["settings"], repo_full_name=row["full_name"])
     llm = ctx.metered(iid)
     done = set(ctx.job.payload.get("done", []))
     for merge in ctx.job.payload.get("merges", []):

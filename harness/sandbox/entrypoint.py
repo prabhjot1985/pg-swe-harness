@@ -54,7 +54,7 @@ WELL_KNOWN_TESTS = [       # (marker file, command), first match wins (§7.1)
     ("pytest.ini", "python -m pytest -q"),
     ("setup.py", "python -m pytest -q"),
     ("go.mod", "go test ./..."),
-    ("Cargo.toml", "cargo test"),
+    ("Cargo.toml", "cargo test --quiet"),
     ("pom.xml", "mvn -q test"),
 ]
 OUT_DIR = ".agentharness/out"
