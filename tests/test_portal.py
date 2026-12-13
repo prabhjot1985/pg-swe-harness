@@ -412,11 +412,20 @@ async def test_portal_workflows_end_to_end(app_client, conn):
     assert any(s["provider"] == "anthropic" and s["hint"] == "••••9999" for s in secs)
     assert "sk-ant-9999" not in json.dumps(secs)
 
-    # 4. Sandbox heartbeat telemetry + SSE stream + Stop + Retry
+    # 4. Sandbox heartbeat telemetry (single + batched events) + SSE stream + Stop + Retry
     hb = await c.post(
         f"/task-runs/{run_id}/heartbeat",
         headers={"Authorization": f"Bearer {run_tok}"},
-        json={"phase": "running", "message": "Tool: edit_file", "log_tail": "editing app.py"},
+        json={
+            "phase": "running",
+            "message": "Tool: edit_file",
+            "log_tail": "editing app.py",
+            "events": [
+                {"kind": "tool", "phase": "planning", "message": "Read: app.py"},
+                {"kind": "tool", "phase": "planning", "message": "Read: app.py"},  # deduped
+                {"kind": "tool", "phase": "implementing", "message": "Edit: app.py"},
+            ],
+        },
     )
     assert hb.status_code == 200
 
@@ -424,7 +433,9 @@ async def test_portal_workflows_end_to_end(app_client, conn):
     assert sse.status_code == 200
     assert "event: snapshot" in sse.text
     assert "event: run_event" in sse.text
-    assert "Tool: edit_file" in sse.text
+    assert sse.text.count("Read: app.py") == 1
+    assert "Edit: app.py" in sse.text
+    assert '"current_phase":"implementing"' in sse.text
 
     stop_r = await c.post(f"/api/portal/installations/1/tasks/{task_id}/cancel")
     assert stop_r.status_code == 200 and stop_r.json()["outcome"] == "task:cancelled"

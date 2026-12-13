@@ -23,6 +23,7 @@ import base64
 import json
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -44,7 +45,7 @@ SAFE_PATH = (
 PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy",
               "no_proxy")
 TOOLCHAIN_VARS = ("GOROOT", "RUSTUP_HOME", "CARGO_HOME")
-HEARTBEAT_S = max(5, int(os.environ.get("HARNESS_HEARTBEAT_S", "15")))
+HEARTBEAT_S = max(2, int(os.environ.get("HARNESS_HEARTBEAT_S", "5")))
 REPORT_RESERVE_S = 60      # time kept back to verify and report before the deadline
 TAIL_CHARS = 4000
 WELL_KNOWN_TESTS = [       # (marker file, command), first match wins (§7.1)
@@ -391,24 +392,202 @@ def _summarize_transcript_line(raw: str) -> str | None:
     return None
 
 
+_READ_TOOLS = frozenset({
+    "read_file", "list_directory", "grep_search", "search_file_content",
+    "glob", "find_files", "read_many_files", "Read", "Glob", "Grep", "LS",
+})
+_SEARCH_TOOLS = frozenset({
+    "grep_search", "search_file_content", "glob", "find_files", "Glob", "Grep",
+})
+_WRITE_TOOLS = frozenset({
+    "write_file", "replace", "edit_file", "Edit", "Write", "MultiEdit", "file_change",
+})
+_SHELL_TOOLS = frozenset({"run_shell_command", "Bash", "shell", "command_execution"})
+_VERIFY_CMD_RE = re.compile(
+    r"\b(cargo\s+(test|check|clippy|fmt)|pytest|python\s+-m\s+pytest|"
+    r"npm\s+test|go\s+test|mvn\s+.*test|make\s+(ci|test|check|lint))\b",
+    re.IGNORECASE,
+)
+
+
+def _format_tool_step(tool_name: str, params: dict[str, Any], work_phase: str
+                      ) -> tuple[str, str, str]:
+    """Classify a tool invocation into ``(next_work_phase, event_phase, message)``."""
+    if tool_name in _READ_TOOLS:
+        target = str(
+            params.get("file_path") or params.get("path") or params.get("directory")
+            or params.get("pattern") or params.get("query") or ""
+        ).strip()
+        if target:
+            verb = ("Search" if tool_name in _SEARCH_TOOLS
+                    else "List" if tool_name in ("list_directory", "LS")
+                    else "Read")
+            msg = f"{verb}: {target}"
+        else:
+            msg = f"Tool: {tool_name}"
+        ev_phase = "planning" if work_phase == "planning" else "implementing"
+        return work_phase, ev_phase, msg[:200]
+
+    if tool_name in _WRITE_TOOLS:
+        target = str(params.get("file_path") or params.get("path") or "").strip()
+        msg = f"Edit: {target}" if target else f"Edit ({tool_name})"
+        return "implementing", "implementing", msg[:200]
+
+    if tool_name in _SHELL_TOOLS:
+        cmd = str(params.get("command") or "").strip()
+        first_line = cmd.splitlines()[0].strip() if cmd else ""
+        ev_phase = "verifying" if _VERIFY_CMD_RE.search(cmd) else "implementing"
+        msg = f"Run: {first_line}" if first_line else f"Tool: {tool_name}"
+        return "implementing", ev_phase, msg[:200]
+
+    return work_phase, work_phase, f"Tool: {tool_name}"[:200]
+
+
+def _drain_transcript_events(progress: dict[str, Any], *, flush_assistant: bool = False
+                             ) -> list[dict[str, Any]]:
+    """Read newly appended JSONL lines from the active transcript and buffer deltas."""
+    transcript: Path | None = progress.get("transcript")
+    if transcript is None or not transcript.is_file():
+        return []
+    offset = int(progress.get("transcript_offset") or 0)
+    try:
+        size = transcript.stat().st_size
+        if size < offset:
+            offset = 0
+        with transcript.open("rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read()
+            new_offset = fh.tell()
+    except OSError:
+        return []
+    progress["transcript_offset"] = new_offset
+
+    buf = str(progress.get("transcript_line_buf") or "") + chunk.decode("utf-8", "replace")
+    lines = buf.split("\n")
+    if buf.endswith("\n"):
+        progress["transcript_line_buf"] = ""
+        lines = lines[:-1]
+    else:
+        progress["transcript_line_buf"] = lines.pop() if lines else ""
+
+    assistant_buf = str(progress.get("assistant_buf") or "")
+    work_phase = str(progress.get("work_phase") or "planning")
+    events: list[dict[str, Any]] = []
+
+    def flush_text() -> None:
+        nonlocal assistant_buf
+        cleaned = " ".join(assistant_buf.strip().splitlines()).strip()
+        assistant_buf = ""
+        if cleaned:
+            events.append({"kind": "step", "phase": work_phase, "message": cleaned[:200]})
+
+    for raw in lines:
+        raw = raw.strip()
+        if not raw.startswith("{"):
+            continue
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get("type")
+        if kind == "init":
+            model = ev.get("model")
+            msg = f"Agent initialized ({model})" if model else "Agent initialized"
+            events.append({"kind": "status", "phase": "planning", "message": msg[:200]})
+        elif kind == "message" and ev.get("role") == "assistant":
+            content = ev.get("content")
+            if isinstance(content, str) and content:
+                if ev.get("delta"):
+                    assistant_buf += content
+                    if "\n" in assistant_buf or len(assistant_buf) >= 240:
+                        flush_text()
+                else:
+                    flush_text()
+                    assistant_buf = content
+                    flush_text()
+        elif kind == "tool_use":
+            flush_text()
+            name = str(ev.get("tool_name") or ev.get("name") or "tool")
+            params = (ev.get("parameters") if isinstance(ev.get("parameters"), dict)
+                      else ev.get("input") if isinstance(ev.get("input"), dict) else {})
+            work_phase, ev_phase, msg = _format_tool_step(name, params, work_phase)
+            events.append({"kind": "step", "phase": ev_phase, "message": msg,
+                           "meta": {"tool": name}})
+        elif kind == "assistant":
+            msg = ev.get("message") or {}
+            for block in msg.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and block.get("text"):
+                    flush_text()
+                    assistant_buf = str(block["text"])
+                    flush_text()
+                elif block.get("type") == "tool_use":
+                    flush_text()
+                    name = str(block.get("name") or "tool")
+                    params = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    work_phase, ev_phase, msg_text = _format_tool_step(name, params, work_phase)
+                    events.append({"kind": "step", "phase": ev_phase, "message": msg_text,
+                                   "meta": {"tool": name}})
+        elif kind in ("item.completed", "item.started"):
+            item = ev.get("item") or {}
+            itype = item.get("type") or ""
+            if itype == "command_execution" and kind == "item.started":
+                flush_text()
+                cmd = str(item.get("command") or "")
+                work_phase, ev_phase, msg_text = _format_tool_step(
+                    "command_execution", {"command": cmd}, work_phase)
+                events.append({"kind": "step", "phase": ev_phase, "message": msg_text,
+                               "meta": {"tool": "command_execution"}})
+            elif itype == "file_change" and kind == "item.completed":
+                flush_text()
+                changes = item.get("changes") or []
+                target = (changes[0].get("path")
+                          if changes and isinstance(changes[0], dict) else "")
+                work_phase, ev_phase, msg_text = _format_tool_step(
+                    "file_change", {"file_path": target or ""}, work_phase)
+                events.append({"kind": "step", "phase": ev_phase, "message": msg_text,
+                               "meta": {"tool": "file_change"}})
+            elif itype in ("agent_message", "assistant_message", "reasoning") and item.get("text"):
+                flush_text()
+                assistant_buf = str(item["text"])
+                flush_text()
+        elif kind == "result":
+            flush_text()
+            status = str(ev.get("status") or ev.get("subtype") or "done")
+            events.append({"kind": "status", "phase": work_phase,
+                           "message": f"Runner finished ({status})"[:200]})
+
+    if flush_assistant:
+        flush_text()
+    progress["assistant_buf"] = assistant_buf
+    progress["work_phase"] = work_phase
+    step_log = progress.setdefault("step_log", [])
+    for item in events:
+        step_log.append(f"[{item['phase']}] {item['message']}")
+    if len(step_log) > 80:
+        del step_log[:-80]
+    return events
+
+
 def _collect_live_progress(progress: dict[str, Any], lock: threading.Lock,
-                           redact) -> dict[str, Any]:
+                           redact, *, flush_assistant: bool = False) -> dict[str, Any]:
     with lock:
+        new_events = _drain_transcript_events(progress, flush_assistant=flush_assistant)
         phase = str(progress.get("phase") or "running")
         message = str(progress.get("message") or "")
-        transcript: Path | None = progress.get("transcript")
+        if new_events and phase in ("running", "planning", "implementing", "verifying"):
+            phase = str(new_events[-1].get("phase") or phase)
+            message = str(new_events[-1]["message"])
+            progress["phase"] = phase
+            progress["message"] = message
+        step_lines = list(progress.get("step_log") or [])[-40:]
         errlog: Path | None = progress.get("errlog")
     tail_parts: list[str] = []
-    t_text = _read_tail_bytes(transcript)
-    if t_text:
-        steps = []
-        for line in t_text.splitlines()[-25:]:
-            summary = _summarize_transcript_line(line)
-            if summary:
-                steps.append(summary)
-        if steps:
-            message = steps[-1]
-            tail_parts.append("\n".join(steps[-15:]))
+    if step_lines:
+        tail_parts.append("\n".join(step_lines))
     e_text = _read_tail_bytes(errlog)
     if e_text:
         tail_parts.append(e_text)
@@ -416,13 +595,25 @@ def _collect_live_progress(progress: dict[str, Any], lock: threading.Lock,
     body: dict[str, Any] = {"phase": phase[:40], "message": redact(message)[:500]}
     if combined_tail:
         body["log_tail"] = combined_tail
+    if new_events:
+        body["events"] = [
+            {
+                "kind": str(ev.get("kind") or "step")[:20],
+                "phase": str(ev.get("phase") or phase)[:40],
+                "message": redact(str(ev.get("message") or ""))[:500],
+                **({"meta": ev["meta"]} if isinstance(ev.get("meta"), dict) else {}),
+            }
+            for ev in new_events[:40]
+        ]
     return body
 
 
 def _send_heartbeat(cb, progress: dict[str, Any], lock: threading.Lock,
-                    cancelled: threading.Event, proc_holder: dict, redact) -> bool:
+                    cancelled: threading.Event, proc_holder: dict, redact,
+                    *, flush_assistant: bool = False) -> bool:
     try:
-        payload = _collect_live_progress(progress, lock, redact)
+        payload = _collect_live_progress(progress, lock, redact,
+                                         flush_assistant=flush_assistant)
         cb.post("heartbeat", payload, retry=False)
         return True
     except Cancelled:
@@ -455,6 +646,10 @@ def run_runner(spec: dict, repo: Path, runner, prompt: str, remaining: float, ag
         with progress_lock:
             progress["transcript"] = transcript
             progress["errlog"] = errlog
+            progress["transcript_offset"] = 0
+            progress["transcript_line_buf"] = ""
+            progress["assistant_buf"] = ""
+            progress["work_phase"] = "planning"
     env = clean_env(agent, runner.env(req))
     kwargs: dict[str, Any] = {}
     if agent is not None:
@@ -545,7 +740,7 @@ def main(argv: list[str] | None = None) -> int:
         retries_used = 0
         n, resume = 0, False
         while True:
-            set_phase("running", f"Running {spec['runner']} ({spec['model']}, attempt {n + 1})")
+            set_phase("planning", f"Running {spec['runner']} ({spec['model']}, attempt {n + 1})")
             remaining = deadline - time.time()
             res, errtail = run_runner(spec, repo, runner, prompt, remaining * 0.85, agent,
                                       resume=resume, proc_holder=holder, gateway=gateway,
@@ -554,6 +749,8 @@ def main(argv: list[str] | None = None) -> int:
             if cancelled.is_set():
                 log("run cancelled")
                 return 0
+            _send_heartbeat(cb, progress, progress_lock, cancelled, holder, redact,
+                            flush_assistant=True)
             result.update(exit_reason=res.exit_reason, runner_reported_usage=res.usage,
                           log_excerpt=redact(errtail))
             commit_leftovers(spec, repo, agent)

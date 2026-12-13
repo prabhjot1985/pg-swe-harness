@@ -205,6 +205,109 @@ def test_runner_parsing(tmp_path):
                                                    {"input": 11, "output": 4})
 
 
+def test_entrypoint_live_progress_drains_gemini_claude_codex(tmp_path):
+    import threading
+
+    t = tmp_path / "transcript.jsonl"
+    err = tmp_path / "runner.log"
+    err.write_text("")
+    lock = threading.Lock()
+    progress = {
+        "phase": "planning",
+        "message": "Starting",
+        "transcript": t,
+        "errlog": err,
+        "transcript_offset": 0,
+        "transcript_line_buf": "",
+        "assistant_buf": "",
+        "work_phase": "planning",
+    }
+
+    # Gemini streaming delta chunks + tool calls across planning -> implementing -> verifying
+    t.write_text("\n".join([
+        json.dumps({"type": "init", "model": "gemini-4-neon"}),
+        json.dumps({"type": "message", "role": "assistant",
+                    "content": "Inspecting ", "delta": True}),
+        json.dumps({"type": "message", "role": "assistant", "content": "README", "delta": True}),
+        json.dumps({"type": "tool_use", "tool_name": "read_file",
+                    "parameters": {"file_path": "README.md"}}),
+        json.dumps({"type": "tool_use", "tool_name": "replace",
+                    "parameters": {"file_path": "README.md"}}),
+        json.dumps({"type": "tool_use", "tool_name": "run_shell_command",
+                    "parameters": {"command": "cargo test"}}),
+    ]) + "\n")
+    body = entrypoint._collect_live_progress(progress, lock, lambda s: s)
+    assert body["phase"] == "verifying"
+    msgs = [(e["kind"], e["phase"], e["message"]) for e in body["events"]]
+    assert ("status", "planning", "Agent initialized (gemini-4-neon)") in msgs
+    assert ("step", "planning", "Inspecting README") in msgs
+    assert ("step", "planning", "Read: README.md") in msgs
+    assert ("step", "implementing", "Edit: README.md") in msgs
+    assert ("step", "verifying", "Run: cargo test") in msgs
+
+    # Second drain with no new lines yields no duplicate events.
+    body2 = entrypoint._collect_live_progress(progress, lock, lambda s: s)
+    assert "events" not in body2
+
+    # Claude Code & Codex formats
+    t2 = tmp_path / "t2.jsonl"
+    t2.write_text("\n".join([
+        json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "Checking code"},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "src/lib.rs"}},
+            {"type": "tool_use", "name": "Edit", "input": {"file_path": "src/lib.rs"}},
+        ]}}),
+        json.dumps({"type": "item.started", "item": {
+            "type": "command_execution", "command": "pytest -q"}}),
+        json.dumps({"type": "item.completed", "item": {
+            "type": "file_change", "changes": [{"path": "docs/guide.md"}]}}),
+    ]) + "\n")
+    p2 = {
+        "phase": "planning", "message": "", "transcript": t2, "errlog": err,
+        "transcript_offset": 0, "transcript_line_buf": "", "assistant_buf": "",
+        "work_phase": "planning",
+    }
+    b2 = entrypoint._collect_live_progress(p2, lock, lambda s: s, flush_assistant=True)
+    msgs2 = [(e["phase"], e["message"]) for e in b2["events"]]
+    assert ("planning", "Read: src/lib.rs") in msgs2
+    assert ("implementing", "Edit: src/lib.rs") in msgs2
+    assert ("verifying", "Run: pytest -q") in msgs2
+    assert ("implementing", "Edit: docs/guide.md") in msgs2
+
+
+async def test_workspace_unbundles_with_file_protocol_disabled(tmp_path):
+    from harness.agents.code.workspace import Workspace
+
+    repo = LocalRepo(tmp_path / "origin")
+    base = repo.commit({"a.txt": "one\n"}, "base")
+    base_bundle = tmp_path / "base.bundle"
+    repo.git("bundle", "create", "-q", str(base_bundle), "main")
+    repo.git("checkout", "-q", "-b", "agent/1-fix", base)
+    head = repo.commit({"a.txt": "two\n"}, "fix")
+    bundle_path = tmp_path / "run.bundle"
+    repo.git("bundle", "create", "-q", str(bundle_path), "agent/1-fix", f"^{base}")
+
+    # Production workspaces disable file:// transport (allow_local=False); unbundle works anyway.
+    ws = await Workspace.open(remote_url="https://github.com/acme/repo.git", token=None,
+                              quota_bytes=10 << 20, allow_local=False)
+    try:
+        # Seed base commit directly into the bare object store (simulating fetch of base_sha).
+        await ws.git("bundle", "unbundle", str(base_bundle))
+
+        await ws.git("bundle", "verify", "-q", str(bundle_path))
+        out = (await ws.git("bundle", "unbundle", str(bundle_path))).decode()
+        sha = next(
+            parts[0] for line in out.splitlines()
+            if len(parts := line.split()) >= 2 and parts[1] == "refs/heads/agent/1-fix"
+        )
+        assert sha == head
+        await ws.git("update-ref", "refs/harness/run", sha)
+        assert await ws.rev_parse("refs/harness/run") == head
+        assert await ws.read(head, "a.txt") == b"two\n"
+    finally:
+        ws.close()
+
+
 def test_strip_instructions_gemini_md(monkeypatch):
     from types import SimpleNamespace
 

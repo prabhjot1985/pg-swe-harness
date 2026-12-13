@@ -506,6 +506,22 @@ async def _load_run(conn, run_id: int, *, lock: bool = False) -> dict | None:
     return await cur.fetchone()
 
 
+async def _record_run_event(pool, *, installation_id: int, task_id: int, run_id: int,
+                            kind: str, phase: str, message: str,
+                            meta: dict | None = None, update_phase: bool = True) -> None:
+    async with pool.connection() as conn, conn.transaction():
+        if update_phase:
+            await conn.execute(
+                "UPDATE task_runs SET current_phase = %s WHERE id = %s AND status = 'reporting'",
+                (phase[:40], run_id))
+        await conn.execute(
+            "INSERT INTO task_run_events (installation_id, task_id, run_id, kind, phase,"
+            " message, meta) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (installation_id, task_id, run_id, kind, phase[:40], message[:500],
+             Jsonb(meta or {})),
+        )
+
+
 def pr_body(task: dict, run: dict, result: TaskRunResult, outcome: guardrails.Outcome,
             ts) -> str:
     lines = [f"Agent-authored change for {task['source_url'] or task['source_key']}.", ""]
@@ -570,6 +586,11 @@ async def handle_task_finalize(ctx) -> None:
         return
 
     # 2. Guardrails on the bundle, in a workspace that can push to this one repo.
+    await _record_run_event(
+        ctx.pool, installation_id=task["installation_id"], task_id=task["id"], run_id=run["id"],
+        kind="status", phase="guardrails",
+        message="Verifying patch bundle and running diff guardrails",
+    )
     ws: Workspace = await ctx.services.open_push_workspace(gh, task["full_name"])
     try:
         await ws.fetch_commits([spec["start_sha"]], [f"refs/heads/{spec['branch']}",
@@ -579,8 +600,18 @@ async def handle_task_finalize(ctx) -> None:
             path.write_bytes(bytes(run["patch"]))
             try:
                 await ws.git("bundle", "verify", "-q", str(path))
-                await ws.git("fetch", "-q", "--no-tags", str(path),
-                             f"+refs/heads/{spec['branch']}:refs/harness/run")
+                unbundled = (await ws.git("bundle", "unbundle", str(path))).decode(
+                    "utf-8", "replace"
+                )
+                want_ref = f"refs/heads/{spec['branch']}"
+                bundle_sha = next(
+                    (parts[0] for line in unbundled.splitlines()
+                     if len(parts := line.split()) >= 2 and parts[1] == want_ref),
+                    None,
+                )
+                if not bundle_sha:
+                    raise GitError(f"bundle missing {want_ref}")
+                await ws.git("update-ref", "refs/harness/run", bundle_sha)
             except GitError as exc:
                 await _reject(ctx, run, task, src, ts, guardrails.Outcome(
                     "rejected", spec["start_sha"], "guardrail:bad_bundle",
@@ -598,8 +629,20 @@ async def handle_task_finalize(ctx) -> None:
             await src.write_status("no_changes", ts,
                                    detail=sanitize_md(result.summary_md, 4000) or "(none)")
             return
+        await _record_run_event(
+            ctx.pool, installation_id=task["installation_id"], task_id=task["id"],
+            run_id=run["id"], kind="guardrails", phase="guardrails",
+            message=f"Guardrails {outcome.verdict}"
+                    + (f" ({len(outcome.flags)} warning(s))" if outcome.flags else ""),
+            meta={"verdict": outcome.verdict, "flags": len(outcome.flags)},
+        )
 
         # 3. Push, fast-forward only: the lease fails if a human moved the branch.
+        await _record_run_event(
+            ctx.pool, installation_id=task["installation_id"], task_id=task["id"],
+            run_id=run["id"], kind="status", phase="publishing",
+            message=f"Pushing branch {spec['branch']} to {task['full_name']}",
+        )
         expected = spec["start_sha"] if spec.get("branch_existed") else ""
         push = await ws.git("push", "--porcelain", "origin",
                             f"{outcome.head_sha}:refs/heads/{spec['branch']}",
@@ -623,6 +666,11 @@ async def handle_task_finalize(ctx) -> None:
         if existing is not None and existing.get("state") == "open":
             pr_number = existing["number"]
         else:
+            await _record_run_event(
+                ctx.pool, installation_id=task["installation_id"], task_id=task["id"],
+                run_id=run["id"], kind="status", phase="publishing",
+                message=f"Opening draft PR on {task['full_name']}",
+            )
             title = f"[agent] {task['title']}"[:250]
             pr = await gh.create_pull(task["full_name"], title=title, head=spec["branch"],
                                       base=task["default_branch"],
@@ -705,18 +753,19 @@ async def _finish_run(ctx, run: dict, task: dict, *, run_status: str, reason: st
         if cur.rowcount == 0:
             return False
         summary_msg = (
-            f"Published PR #{pr['number']}" if pr is not None
+            f"Submitted PR #{pr['number']}" if pr is not None
             else f"Run finished ({run_status}" + (f": {reason}" if reason else "") + ")"
         )
         await conn.execute(
             "INSERT INTO task_run_events (installation_id, task_id, run_id, kind, phase,"
             " message, meta) VALUES (%s, %s, %s, %s, %s, %s, %s)",
             (task["installation_id"], task["id"], run["id"],
-             "guardrails" if run_status in ("succeeded", "rejected") else "status",
+             "status" if pr is not None or run_status not in ("rejected",) else "guardrails",
              "done" if run_status == "succeeded" else run_status,
              summary_msg[:500],
              Jsonb({"run_status": run_status, "reason": reason,
-                    "pr_number": pr["number"] if pr else None})),
+                    "pr_number": pr["number"] if pr else None,
+                    "pushed_sha": pushed_sha})),
         )
         pr_id = None
         if pr is not None:
