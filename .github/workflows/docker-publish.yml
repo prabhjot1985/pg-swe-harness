@@ -1,0 +1,137 @@
+name: Build & Publish Docker Images
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "pyproject.toml"
+      - "harness/**"
+      - "portal/**"
+      - "deploy/sandbox/**"
+      - ".github/workflows/docker-publish.yml"
+  workflow_dispatch:
+    inputs:
+      claude_code_version:
+        description: "Claude Code CLI version for sandbox image"
+        required: false
+        default: "latest"
+      codex_version:
+        description: "OpenAI Codex CLI version for sandbox image"
+        required: false
+        default: "latest"
+      gemini_cli_version:
+        description: "Gemini CLI version for sandbox image"
+        required: false
+        default: "latest"
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-publish:
+    name: Build ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: harness
+            image: pg-swe-harness
+            context: "."
+            file: Dockerfile
+          - name: portal
+            image: pg-swe-harness-portal
+            context: "./portal"
+            file: portal/Dockerfile
+          - name: sandbox
+            image: pg-swe-harness-sandbox
+            context: "."
+            file: deploy/sandbox/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine publish mode
+        id: publish_mode
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+            echo "platforms=linux/amd64,linux/arm64" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
+            if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+              echo "::warning::DOCKERHUB_USERNAME and/or DOCKERHUB_TOKEN secrets are not configured; building images without pushing to Docker Hub."
+            fi
+          fi
+
+      - name: Set up QEMU
+        if: steps.publish_mode.outputs.push == 'true'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: steps.publish_mode.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ secrets.DOCKERHUB_USERNAME || github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Prepare sandbox build args
+        id: build_args
+        if: matrix.name == 'sandbox'
+        env:
+          CLAUDE_CODE_VERSION: ${{ inputs.claude_code_version || 'latest' }}
+          CODEX_VERSION: ${{ inputs.codex_version || 'latest' }}
+          GEMINI_CLI_VERSION: ${{ inputs.gemini_cli_version || 'latest' }}
+        run: |
+          {
+            echo "args<<EOF"
+            echo "CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}"
+            echo "CODEX_VERSION=${CODEX_VERSION}"
+            echo "GEMINI_CLI_VERSION=${GEMINI_CLI_VERSION}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: ${{ steps.publish_mode.outputs.platforms }}
+          push: ${{ steps.publish_mode.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ steps.build_args.outputs.args }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
