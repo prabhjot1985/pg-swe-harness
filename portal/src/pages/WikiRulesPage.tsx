@@ -1,239 +1,326 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { ArrowUpRight, Ban, Plus, XCircle } from "lucide-react";
-import { api, RepositoryInfo, WikiCandidates, WikiRule } from "../api/client";
-import { EmptyState } from "../components/EmptyState";
-import { Pagination } from "../components/Pagination";
-import { StatusBadge } from "../components/StatusBadge";
+import React, { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowUpRight, Ban, BookOpenCheck, Download, Plus, XCircle } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
+import { toast } from "sonner";
+import { api, WikiRule } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { exportCsv } from "../lib/export";
+import {
+  Badge,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  Checkbox,
+  EmptyState,
+  Field,
+  getErrorMessage,
+  Input,
+  PageHeader,
+  Pagination,
+  QueryError,
+  SearchInput,
+  Select,
+  SkeletonCard,
+  StatusBadge,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+  useConfirm,
+} from "../ui";
 
 const PAGE_SIZE = 100;
 
 export function WikiRulesPage() {
-  const { selectedId } = useAuth();
-  const [tab, setTab] = useState<"rules" | "candidates">("rules");
-  const [rules, setRules] = useState<WikiRule[]>([]);
-  const [total, setTotal] = useState(0);
-  const [offset, setOffset] = useState(0);
-  const [candidates, setCandidates] = useState<WikiCandidates>({ conflicts: [], promotions: [] });
-  const [repos, setRepos] = useState<RepositoryInfo[]>([]);
-  const [statusFilter, setStatusFilter] = useState("active");
-  const [repoFilter, setRepoFilter] = useState<string>("");
-  const [flaggedOnly, setFlaggedOnly] = useState(false);
-  const [searchInput, setSearchInput] = useState("");
-  const [debouncedQ, setDebouncedQ] = useState("");
+  const { selectedId, can } = useAuth();
+  const confirm = useConfirm();
+  const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  // Seed rule form
+  const tab = (searchParams.get("tab") === "candidates" ? "candidates" : "rules") as
+    | "rules"
+    | "candidates";
+  const statusFilter = searchParams.get("status") || "active";
+  const repoFilter = searchParams.get("repo_id") || "";
+  const flaggedOnly = searchParams.get("flagged") === "1";
+  const urlQ = searchParams.get("q") || "";
+  const offset = Math.max(0, Number(searchParams.get("offset") || 0) || 0);
+
+  const [searchInput, setSearchInput] = useState(urlQ);
   const [seedRepoId, setSeedRepoId] = useState<string>("");
   const [seedCategory, setSeedCategory] = useState("architecture");
   const [seedDesc, setSeedDesc] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => {
-      setDebouncedQ(searchInput);
-      setOffset(0);
+      if (searchInput === urlQ) return;
+      const next = new URLSearchParams(searchParams);
+      if (searchInput.trim()) next.set("q", searchInput.trim());
+      else next.delete("q");
+      next.delete("offset");
+      setSearchParams(next, { replace: true });
     }, 250);
     return () => clearTimeout(t);
-  }, [searchInput]);
+  }, [searchInput, urlQ, searchParams, setSearchParams]);
 
-  const load = useCallback(async () => {
-    if (!selectedId) return;
-    setError(null);
-    try {
-      const [ov, ruleRes, candRes] = await Promise.all([
-        api.overview(selectedId),
-        api.listWikiRules(selectedId, {
-          status: statusFilter,
-          repo_id: repoFilter ? Number(repoFilter) : undefined,
-          flagged: flaggedOnly,
-          q: debouncedQ || undefined,
-          offset,
-          limit: PAGE_SIZE,
-        }),
-        api.listWikiCandidates(selectedId),
-      ]);
-      setRepos(ov.repositories);
-      setRules(ruleRes.rules);
-      setTotal(ruleRes.total);
-      setCandidates(candRes);
-    } catch (err: any) {
-      setError(err?.message || "Failed to load wiki governance");
+  const setFilterParams = (updates: Record<string, string | null>) => {
+    const next = new URLSearchParams(searchParams);
+    for (const [k, v] of Object.entries(updates)) {
+      if (!v) next.delete(k);
+      else next.set(k, v);
     }
-  }, [selectedId, statusFilter, repoFilter, flaggedOnly, debouncedQ, offset]);
+    setSearchParams(next, { replace: true });
+  };
 
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const overviewQuery = useQuery({
+    queryKey: ["overview", selectedId, "30d"],
+    queryFn: () => api.overview(selectedId!, "30d"),
+    enabled: !!selectedId,
+  });
 
-  async function onSeed(e: React.FormEvent) {
-    e.preventDefault();
-    if (!selectedId || !seedDesc.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await api.seedWikiRule(selectedId, {
+  const rulesQuery = useQuery({
+    queryKey: ["wiki-rules", selectedId, statusFilter, repoFilter, flaggedOnly, urlQ, offset],
+    queryFn: () =>
+      api.listWikiRules(selectedId!, {
+        status: statusFilter,
+        repo_id: repoFilter ? Number(repoFilter) : undefined,
+        flagged: flaggedOnly,
+        q: urlQ || undefined,
+        offset,
+        limit: PAGE_SIZE,
+      }),
+    enabled: !!selectedId,
+  });
+
+  const candidatesQuery = useQuery({
+    queryKey: ["wiki-candidates", selectedId],
+    queryFn: () => api.listWikiCandidates(selectedId!),
+    enabled: !!selectedId,
+  });
+
+  const seedMut = useMutation({
+    mutationFn: () =>
+      api.seedWikiRule(selectedId!, {
         repo_id: seedRepoId ? Number(seedRepoId) : null,
         topic_category: seedCategory.trim() || "style",
         rule_description: seedDesc.trim(),
-      });
+      }),
+    onSuccess: () => {
       setSeedDesc("");
-      await load();
-    } catch (err: any) {
-      setError(err?.message || "Failed to seed rule");
-    } finally {
-      setBusy(false);
-    }
-  }
+      toast.success("Seeded manual wiki rule");
+      void qc.invalidateQueries({ queryKey: ["wiki-rules", selectedId] });
+    },
+    onError: (err) => toast.error(getErrorMessage(err, "Failed to seed rule")),
+  });
 
-  async function onPatchRule(ruleId: number, action: "deprecate" | "promote") {
-    if (!selectedId) return;
-    setBusy(true);
-    try {
-      await api.patchWikiRule(selectedId, ruleId, action);
-      await load();
-    } catch (err: any) {
-      setError(err?.message || `Failed to ${action} rule`);
-    } finally {
-      setBusy(false);
-    }
-  }
+  const patchMut = useMutation({
+    mutationFn: ({ ruleId, action }: { ruleId: number; action: "deprecate" | "promote" }) =>
+      api.patchWikiRule(selectedId!, ruleId, action),
+    onSuccess: (_res, vars) => {
+      toast.success(vars.action === "promote" ? "Promoted rule org-wide" : "Deprecated rule");
+      void qc.invalidateQueries({ queryKey: ["wiki-rules", selectedId] });
+      void qc.invalidateQueries({ queryKey: ["wiki-candidates", selectedId] });
+    },
+    onError: (err) => toast.error(getErrorMessage(err, "Failed to update rule")),
+  });
 
-  async function onDismissConflict(id: number) {
-    if (!selectedId) return;
-    setBusy(true);
-    try {
-      await api.dismissWikiCandidate(selectedId, id);
-      await load();
-    } catch (err: any) {
-      setError(err?.message || "Failed to dismiss conflict");
-    } finally {
-      setBusy(false);
-    }
-  }
+  const dismissMut = useMutation({
+    mutationFn: (id: number) => api.dismissWikiCandidate(selectedId!, id),
+    onSuccess: () => {
+      toast.success("Dismissed conflict candidate");
+      void qc.invalidateQueries({ queryKey: ["wiki-candidates", selectedId] });
+    },
+    onError: (err) => toast.error(getErrorMessage(err, "Failed to dismiss conflict")),
+  });
+
+  const isAdmin = can("admin");
+  const adminReason = isAdmin ? null : "Requires admin role for this installation";
 
   if (!selectedId) {
     return (
       <EmptyState
+        icon={BookOpenCheck}
         title="No installation selected"
         description="Select an installation in the sidebar to inspect and govern extracted wiki conventions."
       />
     );
   }
 
+  const repos = overviewQuery.data?.repositories ?? [];
+  const rules = rulesQuery.data?.rules ?? [];
+  const total = rulesQuery.data?.total ?? 0;
+  const candidates = candidatesQuery.data ?? { conflicts: [], promotions: [] };
   const candidateCount = candidates.conflicts.length + candidates.promotions.length;
+
+  const handleDeprecate = async (r: WikiRule) => {
+    const ok = await confirm({
+      title: `Deprecate wiki rule #${r.id}?`,
+      description: r.rule_description,
+      consequences: ["The rule will no longer be injected into future PR reviews or task runs."],
+      confirmLabel: "Deprecate rule",
+      tone: "danger",
+    });
+    if (ok) patchMut.mutate({ ruleId: r.id, action: "deprecate" });
+  };
+
+  const handleDismiss = async (id: number, desc: string) => {
+    const ok = await confirm({
+      title: "Dismiss conflict candidate?",
+      description: desc,
+      confirmLabel: "Dismiss",
+      tone: "warning",
+    });
+    if (ok) dismissMut.mutate(id);
+  };
+
+  const onExport = () => {
+    exportCsv("wiki-rules", rules, [
+      { header: "id", value: (r) => r.id },
+      { header: "scope", value: (r) => r.repo_full_name || "org-wide" },
+      { header: "category", value: (r) => r.topic_category },
+      { header: "status", value: (r) => r.status },
+      { header: "source_type", value: (r) => r.source_type },
+      { header: "confidence", value: (r) => r.confidence },
+      { header: "reinforcement_count", value: (r) => r.reinforcement_count },
+      { header: "injected", value: (r) => r.injected },
+      { header: "rule_description", value: (r) => r.rule_description },
+    ]);
+    toast.success("Exported wiki rules CSV");
+  };
+
+  const onSeedSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!seedDesc.trim() || !isAdmin) return;
+    seedMut.mutate();
+  };
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-zinc-100">Wiki Governance</h1>
-          <p className="text-xs text-zinc-400">
-            Review extracted team conventions, promote repo rules org-wide, or seed manual
-            guardrails
-          </p>
-        </div>
+      <PageHeader
+        title="Wiki Governance"
+        description="Review extracted team conventions, promote repo rules org-wide, or seed manual guardrails"
+        actions={
+          <Button size="sm" icon={Download} onClick={onExport} disabled={!rules.length}>
+            CSV
+          </Button>
+        }
+      />
 
-        <div className="flex rounded-lg border border-zinc-800 bg-zinc-900 p-1 text-xs">
-          <button
-            onClick={() => setTab("rules")}
-            className={`rounded-md px-3 py-1.5 font-medium ${
-              tab === "rules" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
-            }`}
-          >
-            Rules ({total})
-          </button>
-          <button
-            onClick={() => setTab("candidates")}
-            className={`rounded-md px-3 py-1.5 font-medium ${
-              tab === "candidates" ? "bg-zinc-800 text-zinc-100" : "text-zinc-400"
-            }`}
-          >
-            Candidates ({candidateCount})
-          </button>
-        </div>
-      </div>
+      <Tabs
+        value={tab}
+        onValueChange={(v) => setFilterParams({ tab: v === "rules" ? null : v })}
+      >
+        <TabsList aria-label="Wiki governance sections">
+          <TabsTrigger value="rules" count={total}>
+            Team Rules
+          </TabsTrigger>
+          <TabsTrigger value="candidates" count={candidateCount}>
+            Conflicts & Promotions
+          </TabsTrigger>
+        </TabsList>
 
-      {error && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-300">
-          {error}
-        </div>
-      )}
-
-      {tab === "rules" ? (
-        <div className="space-y-5">
+        <TabsContent value="rules" className="space-y-5">
           {/* Seed Rule Form */}
-          <form
-            onSubmit={onSeed}
-            className="grid grid-cols-1 gap-3 rounded-xl border border-zinc-800 bg-zinc-900 p-4 md:grid-cols-12"
-          >
-            <select
-              value={seedRepoId}
-              onChange={(e) => setSeedRepoId(e.target.value)}
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs md:col-span-3"
-            >
-              <option value="">Org-wide rule</option>
-              {repos.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.full_name}
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              value={seedCategory}
-              onChange={(e) => setSeedCategory(e.target.value)}
-              placeholder="Topic category"
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs md:col-span-2"
+          <Card>
+            <CardHeader
+              title="Seed Manual Rule"
+              description="Add an explicit convention that agents and reviewers must follow"
             />
-            <input
-              type="text"
-              required
-              maxLength={280}
-              value={seedDesc}
-              onChange={(e) => setSeedDesc(e.target.value)}
-              placeholder="Rule description (max 280 chars)..."
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs md:col-span-5"
-            />
-            <button
-              type="submit"
-              disabled={busy || !seedDesc.trim()}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 md:col-span-2"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Seed Rule
-            </button>
-          </form>
+            <CardBody>
+              <form
+                onSubmit={onSeedSubmit}
+                className="grid grid-cols-1 gap-4 md:grid-cols-12 md:items-end"
+              >
+                <Field label="Scope" className="md:col-span-3">
+                  <Select
+                    value={seedRepoId}
+                    onChange={(e) => setSeedRepoId(e.target.value)}
+                    disabled={!isAdmin}
+                  >
+                    <option value="">Org-wide rule</option>
+                    {repos.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.full_name}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                <Field label="Topic category" className="md:col-span-2">
+                  <Input
+                    value={seedCategory}
+                    onChange={(e) => setSeedCategory(e.target.value)}
+                    placeholder="architecture"
+                    disabled={!isAdmin}
+                  />
+                </Field>
+                <Field
+                  label="Rule description"
+                  labelAside={
+                    <span className="font-mono text-xs text-fg-subtle tabular">
+                      {seedDesc.length}/280
+                    </span>
+                  }
+                  className="md:col-span-5"
+                >
+                  <Input
+                    required
+                    maxLength={280}
+                    value={seedDesc}
+                    onChange={(e) => setSeedDesc(e.target.value)}
+                    placeholder="e.g. Always pass tenant_id filter to repository queries"
+                    disabled={!isAdmin}
+                  />
+                </Field>
+                <div className="md:col-span-2">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="md"
+                    icon={Plus}
+                    loading={seedMut.isPending}
+                    disabled={!seedDesc.trim()}
+                    disabledReason={adminReason}
+                    className="w-full"
+                  >
+                    Seed Rule
+                  </Button>
+                </div>
+              </form>
+            </CardBody>
+          </Card>
 
           {/* Filters */}
           <div className="flex flex-wrap items-center gap-3">
-            <input
-              type="text"
+            <SearchInput
               value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Search rule or topic..."
-              className="w-56 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
+              onChange={setSearchInput}
+              placeholder="Search rule or topic…"
             />
-            <select
+            <Select
+              controlSize="sm"
+              aria-label="Filter by rule status"
               value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value);
-                setOffset(0);
-              }}
-              className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs"
+              onChange={(e) =>
+                setFilterParams({
+                  status: e.target.value === "active" ? null : e.target.value,
+                  offset: null,
+                })
+              }
+              className="w-40"
             >
-              <option value="active">active</option>
-              <option value="deprecated">deprecated</option>
-              <option value="superseded">superseded</option>
-              <option value="all">all statuses</option>
-            </select>
-            <select
+              <option value="active">Active</option>
+              <option value="deprecated">Deprecated</option>
+              <option value="superseded">Superseded</option>
+              <option value="all">All statuses</option>
+            </Select>
+            <Select
+              controlSize="sm"
+              aria-label="Filter by repository scope"
               value={repoFilter}
-              onChange={(e) => {
-                setRepoFilter(e.target.value);
-                setOffset(0);
-              }}
-              className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs"
+              onChange={(e) => setFilterParams({ repo_id: e.target.value || null, offset: null })}
+              className="w-52"
             >
               <option value="">All scopes</option>
               {repos.map((r) => (
@@ -241,168 +328,180 @@ export function WikiRulesPage() {
                   {r.full_name}
                 </option>
               ))}
-            </select>
-            <label className="flex items-center gap-2 text-xs text-zinc-300">
-              <input
-                type="checkbox"
-                checked={flaggedOnly}
-                onChange={(e) => {
-                  setFlaggedOnly(e.target.checked);
-                  setOffset(0);
-                }}
-                className="h-3.5 w-3.5 rounded border-zinc-600 bg-zinc-950 text-emerald-500"
-              />
-              Flagged manual rules only
-            </label>
+            </Select>
+            <Checkbox
+              label="Flagged manual rules only"
+              checked={flaggedOnly}
+              onChange={(v) => setFilterParams({ flagged: v ? "1" : null, offset: null })}
+            />
           </div>
 
-          {/* Rules List */}
-          <div className="space-y-3">
-            {rules.length === 0 ? (
-              <EmptyState
-                title="No wiki rules match"
-                description="Seed a manual team rule above or merge PRs so the Wiki Agent extracts conventions automatically."
-              />
-            ) : (
-              rules.map((r) => (
-                <div
-                  key={r.id}
-                  className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-900 p-4"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <StatusBadge status={r.status} />
-                      <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-200">
-                        {r.repo_full_name || "org-wide"}
-                      </span>
-                      <span className="rounded bg-zinc-800/80 px-2 py-0.5 text-[11px] text-zinc-300">
-                        {r.topic_category}
-                      </span>
-                      <span className="font-mono text-[11px] text-zinc-400">
-                        {r.source_type} · conf {Number(r.confidence).toFixed(2)} · x
-                        {r.reinforcement_count}
-                      </span>
-                      {r.injected && (
-                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                          injected
+          {rulesQuery.isLoading && !rulesQuery.data ? (
+            <SkeletonCard rows={5} />
+          ) : rulesQuery.error && !rulesQuery.data ? (
+            <QueryError error={rulesQuery.error} onRetry={() => void rulesQuery.refetch()} />
+          ) : rules.length === 0 ? (
+            <EmptyState
+              icon={BookOpenCheck}
+              title="No wiki rules match"
+              description="Seed a manual team rule above or merge PRs so the Wiki Agent extracts conventions automatically."
+            />
+          ) : (
+            <div className="space-y-3">
+              {rules.map((r) => (
+                <Card key={r.id} className="p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusBadge status={r.status} />
+                        <Badge mono>{r.repo_full_name || "org-wide"}</Badge>
+                        <Badge>{r.topic_category}</Badge>
+                        <span className="font-mono text-xs text-fg-subtle tabular">
+                          {r.source_type} · conf {Number(r.confidence).toFixed(2)} · ×
+                          {r.reinforcement_count}
                         </span>
-                      )}
+                        {r.injected && <Badge tone="success">Injected</Badge>}
+                      </div>
+                      <p className="text-sm text-fg">{r.rule_description}</p>
                     </div>
-                    <p className="text-sm text-zinc-100">{r.rule_description}</p>
-                  </div>
 
-                  {r.status === "active" && (
-                    <div className="flex shrink-0 items-center gap-2">
-                      {r.repo_id != null && (
-                        <button
-                          onClick={() => void onPatchRule(r.id, "promote")}
-                          disabled={busy}
-                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
+                    {r.status === "active" && (
+                      <div className="flex shrink-0 items-center gap-2">
+                        {r.repo_id != null && (
+                          <Button
+                            size="sm"
+                            icon={ArrowUpRight}
+                            loading={
+                              patchMut.isPending &&
+                              patchMut.variables?.ruleId === r.id &&
+                              patchMut.variables?.action === "promote"
+                            }
+                            disabledReason={adminReason}
+                            onClick={() => patchMut.mutate({ ruleId: r.id, action: "promote" })}
+                          >
+                            Promote to Org
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="danger-soft"
+                          icon={Ban}
+                          loading={
+                            patchMut.isPending &&
+                            patchMut.variables?.ruleId === r.id &&
+                            patchMut.variables?.action === "deprecate"
+                          }
+                          disabledReason={adminReason}
+                          onClick={() => void handleDeprecate(r)}
                         >
-                          <ArrowUpRight className="h-3.5 w-3.5" />
-                          Promote to Org
-                        </button>
-                      )}
-                      <button
-                        onClick={() => void onPatchRule(r.id, "deprecate")}
-                        disabled={busy}
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
-                      >
-                        <Ban className="h-3.5 w-3.5" />
-                        Deprecate
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-          <Pagination
-            total={total}
-            offset={offset}
-            limit={PAGE_SIZE}
-            count={rules.length}
-            onPageChange={setOffset}
-          />
-        </div>
-      ) : (
-        <div className="space-y-6">
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-            <h2 className="text-sm font-semibold text-zinc-100">Conflict Candidates</h2>
-            <p className="text-xs text-zinc-400">
-              Repo rules that appear to contradict an active org-wide rule
-            </p>
-            <div className="mt-4 space-y-3">
+                          Deprecate
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                </Card>
+              ))}
+            </div>
+          )}
+
+          <Card>
+            <Pagination
+              total={total}
+              offset={offset}
+              limit={PAGE_SIZE}
+              count={rules.length}
+              noun="rules"
+              onPageChange={(nextOffset) =>
+                setFilterParams({ offset: nextOffset > 0 ? String(nextOffset) : null })
+              }
+            />
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="candidates" className="space-y-6">
+          <Card>
+            <CardHeader
+              title="Conflict Candidates"
+              description="Repo rules that appear to contradict an active org-wide rule"
+            />
+            <CardBody className="space-y-3">
               {candidates.conflicts.length === 0 ? (
-                <p className="text-xs text-zinc-500">No open conflicts.</p>
+                <p className="text-sm text-fg-subtle">No open conflicts.</p>
               ) : (
                 candidates.conflicts.map((c) => (
                   <div
                     key={c.id}
-                    className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-zinc-800 bg-zinc-950/70 p-4"
+                    className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border bg-surface-2/50 p-4"
                   >
-                    <div className="space-y-1 text-xs">
-                      <div className="font-mono text-zinc-400">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="font-mono text-xs text-fg-subtle">
                         {c.repo_full_name || `repo ${c.repo_id}`} · {c.topic_category}
                       </div>
-                      <div className="text-sm text-zinc-100">{c.rule_description}</div>
+                      <div className="text-sm font-medium text-fg">{c.rule_description}</div>
                       {c.org_rule_description && (
-                        <div className="text-zinc-400">
+                        <div className="text-xs text-fg-muted">
                           Conflicts with org rule #{c.org_rule_id}: {c.org_rule_description}
                         </div>
                       )}
                     </div>
-                    <button
-                      onClick={() => void onDismissConflict(c.id)}
-                      disabled={busy}
-                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
+                    <Button
+                      size="sm"
+                      icon={XCircle}
+                      loading={dismissMut.isPending && dismissMut.variables === c.id}
+                      disabledReason={adminReason}
+                      onClick={() => void handleDismiss(c.id, c.rule_description)}
                     >
-                      <XCircle className="h-3.5 w-3.5" />
                       Dismiss
-                    </button>
+                    </Button>
                   </div>
                 ))
               )}
-            </div>
-          </div>
+            </CardBody>
+          </Card>
 
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900 p-5">
-            <h2 className="text-sm font-semibold text-zinc-100">Org Promotion Candidates</h2>
-            <p className="text-xs text-zinc-400">
-              Equivalent rules learned independently across 2 or more repositories
-            </p>
-            <div className="mt-4 space-y-3">
+          <Card>
+            <CardHeader
+              title="Org Promotion Candidates"
+              description="Equivalent rules learned independently across 2 or more repositories"
+            />
+            <CardBody className="space-y-3">
               {candidates.promotions.length === 0 ? (
-                <p className="text-xs text-zinc-500">No promotion candidates yet.</p>
+                <p className="text-sm text-fg-subtle">No promotion candidates yet.</p>
               ) : (
                 candidates.promotions.map((p, idx) => (
                   <div
                     key={idx}
-                    className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-zinc-800 bg-zinc-950/70 p-4"
+                    className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border bg-surface-2/50 p-4"
                   >
-                    <div className="space-y-1 text-xs">
-                      <div className="font-mono text-zinc-400">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="font-mono text-xs text-fg-subtle">
                         {p.topic_category} · {p.repos.length} repositories
                       </div>
-                      <div className="text-sm text-zinc-100">{p.rule_description}</div>
+                      <div className="text-sm font-medium text-fg">{p.rule_description}</div>
                     </div>
                     {p.rule_ids[0] != null && (
-                      <button
-                        onClick={() => void onPatchRule(p.rule_ids[0], "promote")}
-                        disabled={busy}
-                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={ArrowUpRight}
+                        loading={
+                          patchMut.isPending && patchMut.variables?.ruleId === p.rule_ids[0]
+                        }
+                        disabledReason={adminReason}
+                        onClick={() =>
+                          patchMut.mutate({ ruleId: p.rule_ids[0], action: "promote" })
+                        }
                       >
-                        <ArrowUpRight className="h-3.5 w-3.5" />
                         Promote to Org
-                      </button>
+                      </Button>
                     )}
                   </div>
                 ))
               )}
-            </div>
-          </div>
-        </div>
-      )}
+            </CardBody>
+          </Card>
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

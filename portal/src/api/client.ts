@@ -1,9 +1,33 @@
+export {
+  fmtUsd,
+  fmtNum,
+  fmtCompact,
+  fmtPct,
+  fmtRelative,
+  fmtAbsolute,
+  fmtDate,
+  fmtDuration,
+  durationBetween,
+  pctChange,
+  pluralize,
+  toNumber,
+} from "../lib/format";
+
+export type Role = "viewer" | "labeller" | "admin";
+
+export const ROLE_RANK: Record<Role, number> = {
+  viewer: 1,
+  labeller: 2,
+  admin: 3,
+};
+
 export interface PortalUser {
   login: string;
   auth_kind: "github" | "operator";
   is_operator: boolean;
   avatar_url: string | null;
   installation_ids: number[];
+  session_expires_at?: string | null;
 }
 
 export interface InstallationSummary {
@@ -11,6 +35,7 @@ export interface InstallationSummary {
   account_login: string;
   account_type: string;
   status: string;
+  role?: Role;
   last_webhook_at: string | null;
   review_mode?: string;
   spend_usd?: string | number;
@@ -99,7 +124,35 @@ export interface DeadJob {
   created_at: string;
 }
 
+export interface DailySpendPoint {
+  date: string;
+  spend_usd: string | number;
+}
+
+export interface PreviousPeriodSummary {
+  reviews_count: number;
+  tasks_count: number;
+  spend_usd: string | number;
+}
+
 export type OverviewWindow = "24h" | "7d" | "30d" | "all";
+
+export interface EffectiveSettings {
+  review_mode: string;
+  review_model: string;
+  summary_model: string;
+  prompt_version: string;
+  agent_runner: string;
+  agent_model: string;
+  agent_max_turns: number;
+  agent_thinking_budget: number | null;
+  task_enabled_repos: string[];
+  task_max_usd_per_run: string | number;
+  task_max_iterations: number;
+  task_autofix_min_severity: string;
+  task_autofix_ci: boolean;
+  spend_ceiling_usd: string | number;
+}
 
 export interface InstallationOverview {
   window: OverviewWindow;
@@ -117,23 +170,8 @@ export interface InstallationOverview {
     active_sandboxes: number;
     dead_jobs: number;
   };
-  settings: Record<string, any>;
-  effective: {
-    review_mode: string;
-    review_model: string;
-    summary_model: string;
-    prompt_version: string;
-    agent_runner: string;
-    agent_model: string;
-    agent_max_turns: number;
-    agent_thinking_budget: number | null;
-    task_enabled_repos: string[];
-    task_max_usd_per_run: string | number;
-    task_max_iterations: number;
-    task_autofix_min_severity: string;
-    task_autofix_ci: boolean;
-    spend_ceiling_usd: string | number;
-  };
+  settings: Record<string, unknown>;
+  effective: EffectiveSettings;
   spend: {
     month: string;
     spend_usd: string | number;
@@ -178,6 +216,8 @@ export interface InstallationOverview {
   repositories: RepositoryInfo[];
   queue: Record<"pending" | "running" | "done" | "dead", number>;
   dead_jobs: DeadJob[];
+  daily_spend?: DailySpendPoint[];
+  previous_period?: PreviousPeriodSummary | null;
 }
 
 export interface TaskRow {
@@ -222,8 +262,8 @@ export interface TaskRun {
   failure_reason: string | null;
   deadline_at: string;
   last_heartbeat_at: string | null;
-  result: Record<string, any> | null;
-  verification: Record<string, any> | null;
+  result: Record<string, unknown> | null;
+  verification: Record<string, unknown> | null;
   token_usage: Record<string, number>;
   token_breakdown: TokenBreakdown;
   thinking_tokens: number;
@@ -243,7 +283,7 @@ export interface TaskRunEvent {
   kind: string;
   phase: string | null;
   message: string;
-  meta: Record<string, any>;
+  meta: Record<string, unknown>;
   created_at: string;
 }
 
@@ -400,12 +440,51 @@ export interface WikiCandidates {
   }>;
 }
 
+export interface AuditEvent {
+  id: number;
+  installation_id: number;
+  actor: string;
+  action: string;
+  method: string;
+  path: string;
+  request_id: string | null;
+  meta: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface InstallationMember {
+  installation_id: number;
+  github_login: string;
+  role: Role;
+  added_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  requestId: string | null;
+  constructor(status: number, message: string, requestId: string | null = null) {
     super(message);
     this.status = status;
+    this.requestId = requestId;
   }
+}
+
+type UnauthorizedHandler = () => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function onUnauthorized(handler: UnauthorizedHandler): () => void {
+  unauthorizedHandler = handler;
+  return () => {
+    if (unauthorizedHandler === handler) {
+      unauthorizedHandler = null;
+    }
+  };
+}
+
+interface ValidationDetailItem {
+  msg?: string;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -418,16 +497,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   });
   if (!resp.ok) {
+    const requestId = resp.headers.get("X-Request-Id");
     let msg = `${resp.status} ${resp.statusText}`;
     try {
-      const body = await resp.json();
+      const body = (await resp.json()) as {
+        detail?: string | ValidationDetailItem[];
+        error?: string;
+      };
       if (typeof body?.detail === "string") msg = body.detail;
-      else if (Array.isArray(body?.detail)) msg = body.detail.map((d: any) => d.msg).join("; ");
-      else if (typeof body?.error === "string") msg = body.error;
+      else if (Array.isArray(body?.detail)) {
+        msg = body.detail.map((d) => d.msg ?? "invalid").join("; ");
+      } else if (typeof body?.error === "string") msg = body.error;
     } catch {
       // ignore json parse errors
     }
-    throw new ApiError(resp.status, msg);
+    if (resp.status === 401 && !path.startsWith("/auth/")) {
+      unauthorizedHandler?.();
+    }
+    throw new ApiError(resp.status, msg, requestId);
   }
   return (await resp.json()) as T;
 }
@@ -441,6 +528,7 @@ export const api = {
       body: JSON.stringify({ token }),
     }),
   logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
+  logoutAll: () => request<{ ok: boolean }>("/auth/logout-all", { method: "POST" }),
   refreshInstallations: () =>
     request<{ installation_ids: number[]; installations: InstallationSummary[] }>(
       "/auth/refresh-installations",
@@ -452,11 +540,15 @@ export const api = {
     request<InstallationOverview>(
       `/api/portal/installations/${iid}/overview?window=${encodeURIComponent(window)}`
     ),
-  patchSettings: (iid: number, patch: Record<string, any>) =>
-    request<{ installation_id: number; settings: Record<string, any>; effective: any }>(
-      `/api/portal/installations/${iid}/settings`,
-      { method: "PATCH", body: JSON.stringify(patch) }
-    ),
+  patchSettings: (iid: number, patch: Record<string, unknown>) =>
+    request<{
+      installation_id: number;
+      settings: Record<string, unknown>;
+      effective: EffectiveSettings;
+    }>(`/api/portal/installations/${iid}/settings`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
   listSecrets: (iid: number) =>
     request<{ secrets: ProviderSecret[] }>(`/api/portal/installations/${iid}/secrets`),
   putSecret: (iid: number, provider: string, api_key: string) =>
@@ -506,7 +598,7 @@ export const api = {
       limit: number;
       offset: number;
       has_more: boolean;
-      runs: any;
+      runs: { sandboxes: number; succeeded: number; failed: number; cost_usd: string | number };
     }>(`/api/portal/installations/${iid}/tasks${suffix}`);
   },
   getTask: (iid: number, taskId: number) =>
@@ -562,7 +654,11 @@ export const api = {
   shadowReport: (iid: number) =>
     request<ShadowReport>(`/api/portal/installations/${iid}/reviews/shadow/report`),
   promoteLive: (iid: number) =>
-    request<any>(`/api/portal/installations/${iid}/reviews/promote-live`, { method: "POST" }),
+    request<{
+      installation_id: number;
+      settings: Record<string, unknown>;
+      effective: EffectiveSettings;
+    }>(`/api/portal/installations/${iid}/reviews/promote-live`, { method: "POST" }),
   listWikiRules: (
     iid: number,
     params: {
@@ -610,29 +706,35 @@ export const api = {
       `/api/portal/installations/${iid}/wiki/candidates/${candidateId}/dismiss`,
       { method: "POST" }
     ),
+  listAuditEvents: (
+    iid: number,
+    params?: { action?: string; actor?: string; q?: string; offset?: number; limit?: number }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.action) qs.set("action", params.action);
+    if (params?.actor) qs.set("actor", params.actor);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.offset != null) qs.set("offset", String(params.offset));
+    if (params?.limit != null) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{
+      events: AuditEvent[];
+      total: number;
+      limit: number;
+      offset: number;
+      has_more: boolean;
+    }>(`/api/portal/installations/${iid}/audit${suffix}`);
+  },
+  listMembers: (iid: number) =>
+    request<{ members: InstallationMember[] }>(`/api/portal/installations/${iid}/members`),
+  upsertMember: (iid: number, githubLogin: string, role: Role) =>
+    request<InstallationMember>(
+      `/api/portal/installations/${iid}/members/${encodeURIComponent(githubLogin)}`,
+      { method: "PUT", body: JSON.stringify({ role }) }
+    ),
+  deleteMember: (iid: number, githubLogin: string) =>
+    request<{ github_login: string; deleted: boolean }>(
+      `/api/portal/installations/${iid}/members/${encodeURIComponent(githubLogin)}`,
+      { method: "DELETE" }
+    ),
 };
-
-export function fmtUsd(v: string | number | null | undefined, digits = 2): string {
-  const n = Number(v ?? 0);
-  if (Number.isNaN(n)) return "$0.00";
-  if (n > 0 && n < 0.01 && digits === 2) return `$${n.toFixed(4)}`;
-  return `$${n.toFixed(digits)}`;
-}
-
-export function fmtNum(n: number | null | undefined): string {
-  return (n ?? 0).toLocaleString();
-}
-
-export function fmtPct(r: number | null | undefined): string {
-  if (r == null) return "—";
-  return `${(r * 100).toFixed(1)}%`;
-}
-
-export function fmtRelative(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  const diff = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
-  if (diff < 60) return `${diff}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
-}

@@ -544,3 +544,118 @@ async def test_portal_scale_pagination_search_bulk_and_broadcaster(app_client, c
     await asyncio.sleep(0.01)
     b.publish(99)
     await waiter
+
+
+async def test_portal_enterprise_audit_rbac_and_logout_all(app_client, conn):
+    app, c = app_client
+    await make_installation(conn, 1)
+    await make_installation(conn, 2)
+    await make_installation(conn, 3)
+    await make_repo(conn, 100, 1)
+    await make_repo(conn, 300, 3)
+    pr_id = await make_pr(conn, repo_id=300, iid=3, number=5, head="h5")
+    rv_cur = await conn.execute(
+        "INSERT INTO reviews (installation_id, pull_request_id, head_sha, prompt_version,"
+        " model, findings, is_shadow, cost_usd)"
+        " VALUES (3, %s, 'h5', 'v1', 'm', %s, true, 0.25) RETURNING id",
+        (
+            pr_id,
+            Jsonb([
+                {
+                    "finding_id": "f99",
+                    "file": "a.py",
+                    "line_start": 1,
+                    "line_end": 1,
+                    "side": "RIGHT",
+                    "category": "logic",
+                    "severity": "medium",
+                    "title": "Shadow bug",
+                }
+            ]),
+        ),
+    )
+    rv_id = (await rv_cur.fetchone())["id"]
+    await conn.commit()
+
+    # Operator adds 'alice' as viewer on installation 3 and labeller on installation 3 later
+    assert (await c.post("/auth/operator", json={"token": "admin-token"})).status_code == 200
+    me_op = (await c.get("/auth/me")).json()
+    assert me_op["user"]["session_expires_at"] is not None
+
+    add_viewer = await c.put(
+        "/api/portal/installations/3/members/alice", json={"role": "viewer"}
+    )
+    assert add_viewer.status_code == 200 and add_viewer.json()["role"] == "viewer"
+
+    # Audit log recorded the member mutation
+    audit_resp = (await c.get("/api/portal/installations/3/audit")).json()
+    assert audit_resp["total"] >= 1
+    assert audit_resp["events"][0]["actor"] == "operator"
+    assert audit_resp["events"][0]["method"] == "PUT"
+
+    # Overview includes 30-day daily_spend and previous_period
+    ov = (await c.get("/api/portal/installations/3/overview?window=7d")).json()
+    assert len(ov["daily_spend"]) == 30
+    assert ov["previous_period"] is not None
+
+    # Sign in as alice via GitHub OAuth (mock grants admin on 1 & 2, NOT 3)
+    await c.post("/auth/logout")
+    login = await c.get("/auth/github/login", follow_redirects=False)
+    state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+    cb = await c.get(
+        f"/auth/github/callback?code=ok&state={state}", follow_redirects=False
+    )
+    assert cb.status_code == 302
+
+    # Alice sees installation 3 with role='viewer'
+    insts = (await c.get("/api/portal/installations")).json()["installations"]
+    by_id = {i["id"]: i for i in insts}
+    assert by_id[1]["role"] == "admin"
+    assert by_id[3]["role"] == "viewer"
+
+    # Viewer can read overview, cannot label findings or change settings
+    assert (await c.get("/api/portal/installations/3/overview")).status_code == 200
+    assert (
+        await c.put(
+            f"/api/portal/installations/3/reviews/{rv_id}/findings/f99/label",
+            json={"verdict": "valid"},
+        )
+    ).status_code == 403
+    assert (
+        await c.patch(
+            "/api/portal/installations/3/settings", json={"review": {"mode": "live"}}
+        )
+    ).status_code == 403
+
+    # Promote alice to labeller via cookieless operator Bearer client
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Authorization": "Bearer admin-token"},
+    ) as op:
+        assert (
+            await op.put(
+                "/api/portal/installations/3/members/alice",
+                json={"role": "labeller"},
+            )
+        ).status_code == 200
+        # Labeller can label shadow findings, still cannot edit settings
+        assert (
+            await c.put(
+                f"/api/portal/installations/3/reviews/{rv_id}/findings/f99/label",
+                json={"verdict": "valid"},
+            )
+        ).status_code == 200
+        assert (
+            await c.patch(
+                "/api/portal/installations/3/settings", json={"review": {"mode": "live"}}
+            )
+        ).status_code == 403
+
+        # logout-all revokes alice's sessions
+        assert (await c.post("/auth/logout-all")).status_code == 200
+        assert (await c.get("/auth/me")).json()["authenticated"] is False
+
+        # Delete member as operator
+        del_resp = await op.delete("/api/portal/installations/3/members/alice")
+        assert del_resp.status_code == 200 and del_resp.json()["deleted"] is True

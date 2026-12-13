@@ -1,26 +1,56 @@
 <!doctype html>
-<html lang="en" class="dark" data-theme="obsidian">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>pg-swe-harness · Tenant Portal</title>
+    <meta name="description" content="Tenant portal for autonomous code review and coding agents." />
+    <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+    <meta property="og:title" content="AgentHarness · Tenant Portal" />
+    <meta property="og:description" content="Autonomous code review and coding agents for your GitHub organization." />
+    <meta property="og:image" content="/og-image.svg" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>AgentHarness</title>
     <script>
+      // Apply theme + density before first paint to avoid a flash of the wrong theme.
       (function () {
         try {
-          var valid = ["obsidian", "daylight", "midnight", "nord", "sunset"];
-          var saved = localStorage.getItem("pg-swe-harness.theme");
-          var theme = valid.indexOf(saved) !== -1 ? saved : "obsidian";
           var root = document.documentElement;
-          root.dataset.theme = theme;
-          var isLight = theme === "daylight";
-          root.classList.toggle("dark", !isLight);
-          root.style.colorScheme = isLight ? "light" : "dark";
+          var valid = ["system", "light", "dark", "midnight", "nord", "sunset"];
+          var legacy = { obsidian: "dark", daylight: "light" };
+          var saved = localStorage.getItem("agentharness.theme");
+          if (!saved) {
+            var old = localStorage.getItem("pg-swe-harness.theme");
+            saved = (old && (legacy[old] || old)) || "system";
+          }
+          if (valid.indexOf(saved) === -1) saved = "system";
+          if (saved === "system") {
+            saved = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+          }
+          root.dataset.theme = saved;
+          root.classList.toggle("dark", saved !== "light");
+          root.style.colorScheme = saved === "light" ? "light" : "dark";
+          root.dataset.density =
+            localStorage.getItem("agentharness.density") === "compact" ? "compact" : "comfortable";
         } catch (e) {}
       })();
     </script>
+    <style>
+      /* Branded splash shown until React mounts. */
+      #boot { position: fixed; inset: 0; display: grid; place-items: center; background: var(--canvas, #0b0d12); }
+      #boot svg { width: 44px; height: 44px; animation: boot-pulse 1.4s ease-in-out infinite; }
+      @keyframes boot-pulse { 0%, 100% { opacity: .55; transform: scale(.96); } 50% { opacity: 1; transform: scale(1); } }
+    </style>
   </head>
-  <body class="bg-zinc-950 text-zinc-100 antialiased selection:bg-emerald-500/30">
-    <div id="root"></div>
+  <body>
+    <div id="root">
+      <div id="boot" aria-busy="true" aria-label="Loading">
+        <svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#6366f1" />
+          <path d="M9 21.5 14.5 10h3L23 21.5h-3.2l-1.1-2.5h-5.4l-1.1 2.5H9Zm5.3-5h3.4L16 12.6l-1.7 3.9Z" fill="#fff" />
+        </svg>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

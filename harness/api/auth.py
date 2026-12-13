@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from harness import secrets_store
@@ -25,6 +26,9 @@ router = APIRouter(prefix="/auth")
 SESSION_COOKIE = "harness_session"
 OAUTH_STATE_COOKIE = "harness_oauth_state"
 
+Role = Literal["viewer", "labeller", "admin"]
+ROLE_RANK: dict[Role, int] = {"viewer": 1, "labeller": 2, "admin": 3}
+
 
 class PortalActor(BaseModel):
     auth_kind: Literal["github", "operator"]
@@ -33,6 +37,8 @@ class PortalActor(BaseModel):
     is_operator: bool = False
     installation_ids: tuple[int, ...] = ()
     session_id: int | None = None
+    session_expires_at: datetime | None = None
+    role: Role = "admin"
     request_id: str = ""
 
 
@@ -180,7 +186,11 @@ async def _create_session(
 
 async def _resolve_actor(request: Request) -> PortalActor | None:
     settings: Settings = request.app.state.settings
-    request_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex
+    request_id = (
+        getattr(request.state, "request_id", None)
+        or request.headers.get("X-Request-Id")
+        or uuid.uuid4().hex
+    )
 
     raw_cookie = request.cookies.get(SESSION_COOKIE)
     if raw_cookie:
@@ -203,6 +213,7 @@ async def _resolve_actor(request: Request) -> PortalActor | None:
                 is_operator=bool(row["is_operator"]),
                 installation_ids=tuple(row["installation_ids"] or ()),
                 session_id=row["id"],
+                session_expires_at=row["expires_at"],
                 request_id=request_id,
             )
 
@@ -230,42 +241,88 @@ async def require_portal_actor(request: Request) -> PortalActor:
 PortalUser = Annotated[PortalActor, Depends(require_portal_actor)]
 
 
-async def require_installation_access(
-    iid: int, request: Request, actor: PortalUser
-) -> PortalActor:
-    if not actor.is_operator and iid not in actor.installation_ids:
-        raise HTTPException(403, "forbidden for this installation")
-    async with request.app.state.pool.connection() as conn:
-        cur = await conn.execute("SELECT 1 FROM installations WHERE id = %s", (iid,))
-        if await cur.fetchone() is None:
-            raise HTTPException(404, "installation not found")
-    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-        audit(
-            f"portal {request.method} {request.url.path}",
-            actor=actor.login,
-            installation_id=iid,
-            request_id=actor.request_id,
-        )
-    return actor
+async def _resolve_role_for_installation(
+    conn, actor: PortalActor, iid: int
+) -> Role | None:
+    if actor.is_operator or iid in actor.installation_ids:
+        return "admin"
+    cur = await conn.execute(
+        "SELECT role FROM installation_members"
+        " WHERE installation_id = %s AND lower(github_login) = lower(%s)",
+        (iid, actor.login),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return None
+    return row["role"]
 
 
-ScopedActor = Annotated[PortalActor, Depends(require_installation_access)]
+def require_role(min_role: Role):
+    async def _check(iid: int, request: Request, actor: PortalUser) -> PortalActor:
+        async with request.app.state.pool.connection() as conn:
+            cur = await conn.execute("SELECT 1 FROM installations WHERE id = %s", (iid,))
+            inst_exists = await cur.fetchone() is not None
+            role = await _resolve_role_for_installation(conn, actor, iid)
+            if role is None:
+                raise HTTPException(403, "forbidden for this installation")
+            if not inst_exists:
+                raise HTTPException(404, "installation not found")
+            if ROLE_RANK[role] < ROLE_RANK[min_role]:
+                raise HTTPException(403, f"requires {min_role} role for this installation")
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                action = f"portal {request.method} {request.url.path}"
+                audit(
+                    action,
+                    actor=actor.login,
+                    installation_id=iid,
+                    request_id=actor.request_id,
+                )
+                async with conn.transaction():
+                    await conn.execute(
+                        "INSERT INTO audit_events"
+                        " (installation_id, actor, action, method, path, request_id, meta)"
+                        " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                        (
+                            iid,
+                            actor.login,
+                            action,
+                            request.method,
+                            request.url.path,
+                            actor.request_id or None,
+                            Jsonb({"role": role, "auth_kind": actor.auth_kind}),
+                        ),
+                    )
+        return actor.model_copy(update={"role": role})
+
+    return _check
+
+
+ScopedViewer = Annotated[PortalActor, Depends(require_role("viewer"))]
+ScopedLabeller = Annotated[PortalActor, Depends(require_role("labeller"))]
+ScopedAdmin = Annotated[PortalActor, Depends(require_role("admin"))]
+ScopedActor = ScopedViewer
 
 
 async def _accessible_installations(conn, actor: PortalActor) -> list[dict[str, Any]]:
     if actor.is_operator:
         cur = await conn.execute(
-            "SELECT id, account_login, account_type, status, last_webhook_at"
+            "SELECT id, account_login, account_type, status, last_webhook_at,"
+            " 'admin'::text AS role"
             " FROM installations ORDER BY id"
         )
-    elif actor.installation_ids:
-        cur = await conn.execute(
-            "SELECT id, account_login, account_type, status, last_webhook_at"
-            " FROM installations WHERE id = ANY(%s) ORDER BY id",
-            (list(actor.installation_ids),),
-        )
-    else:
-        return []
+        return await cur.fetchall()
+    cur = await conn.execute(
+        """
+        SELECT i.id, i.account_login, i.account_type, i.status, i.last_webhook_at,
+               CASE WHEN i.id = ANY(%s) THEN 'admin' ELSE m.role END AS role
+        FROM installations i
+        LEFT JOIN installation_members m
+               ON m.installation_id = i.id AND lower(m.github_login) = lower(%s)
+        WHERE i.id = ANY(%s) OR m.github_login IS NOT NULL
+        ORDER BY i.id
+        """,
+        (list(actor.installation_ids), actor.login, list(actor.installation_ids)),
+    )
     return await cur.fetchall()
 
 
@@ -474,6 +531,19 @@ async def logout(request: Request) -> JSONResponse:
     return resp
 
 
+@router.post("/logout-all")
+async def logout_all(request: Request, actor: PortalUser) -> JSONResponse:
+    async with request.app.state.pool.connection() as conn, conn.transaction():
+        await conn.execute(
+            "DELETE FROM portal_sessions WHERE lower(github_login) = lower(%s)"
+            " AND auth_kind = %s",
+            (actor.login, actor.auth_kind),
+        )
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(SESSION_COOKIE, path="/")
+    return resp
+
+
 @router.get("/me")
 async def me(request: Request) -> dict:
     settings: Settings = request.app.state.settings
@@ -495,6 +565,7 @@ async def me(request: Request) -> dict:
                 "is_operator": actor.is_operator,
                 "avatar_url": actor.avatar_url,
                 "installation_ids": list(actor.installation_ids),
+                "session_expires_at": actor.session_expires_at,
             }
             if actor is not None
             else None

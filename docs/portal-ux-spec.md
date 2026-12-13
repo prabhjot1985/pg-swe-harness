@@ -1,120 +1,96 @@
 # M3 Tenant Portal & Live Run UX Specification
 
-> Design and component specification for the local-first **pg-swe-harness** Tenant Portal (`portal/`), served alongside the API in Docker Compose on port `3000`.
+> Design and component specification for the **AgentHarness** Tenant Portal (`portal/`), served alongside the API in Docker Compose on port `3000`.
 
 ---
 
 ## 1. Visual Design System
 
-The portal is a dark-first operational engineering console designed for fast scanning of live sandbox runs, token/spend telemetry, shadow review labeling, and repository settings.
+The portal is a semantic-token operational console designed for fast scanning of live sandbox runs, token/spend telemetry, shadow review labeling, and repository governance across both light and dark environments.
 
-### Color Palette & Surface Hierarchy
-| Token / Role | Tailwind Utility | Hex | Usage |
-|---|---|---|---|
-| Canvas background | `bg-zinc-950` | `#09090b` | Root viewport, terminal panes |
-| Primary surface | `bg-zinc-900` | `#18181b` | Cards, sidebar, tables, drawers |
-| Elevated surface | `bg-zinc-800/70` | `#27272a` | Hover states, table headers, active nav |
-| Subtle border | `border-zinc-800` | `#27272a` | Card & table dividers |
-| Strong border | `border-zinc-700` | `#3f3f46` | Inputs, interactive pills, focus rings |
-| Primary text | `text-zinc-100` | `#f4f4f5` | Headings, values, primary copy |
-| Muted text | `text-zinc-400` | `#a1a1aa` | Labels, timestamps, secondary metadata |
-| Primary accent | `emerald-500` / `emerald-400` | `#10b981` | Healthy, live, merged, valid, active CTA |
-| Warning accent | `amber-500` / `amber-400` | `#f59e0b` | Shadow mode, iterating, queued, nit, nearing ceiling |
-| Danger accent | `rose-500` / `rose-400` | `#f43f5e` | Failed, dead job, invalid, over ceiling, stop button |
-| Info / live accent | `sky-500` / `sky-400` | `#0ea5e9` | Running sandbox, SSE connected, thinking tokens |
+### Semantic Design Tokens (`portal/src/index.css`)
+Components use **role tokens** (`--canvas`, `--surface`, `--surface-2`, `--surface-3`, `--border`, `--border-strong`, `--fg`, `--fg-muted`, `--fg-subtle`, `--accent`, `--success`, `--warning`, `--danger`, `--info`, `--neutral`) mapped via Tailwind v4 `@theme inline`.
+
+Supported themes (`ThemeContext`):
+- **Primary:** `system` (follows `prefers-color-scheme`), `light`, `dark`
+- **Optional palettes:** `midnight`, `nord`, `sunset`
+
+Table density (`data-density`): `comfortable` (default) and `compact`, toggled from the user menu or `⌘K` command palette.
 
 ### Typography & Spacing
-- **UI font:** System UI sans (`Inter`, `-apple-system`, `BlinkMacSystemFont`, `Segoe UI`, sans-serif).
-- **Monospace font (`font-mono`):** Used for all numeric KPIs (`tabular-nums`), USD amounts, token counts, SHAs, branch names, job IDs, and live sandbox log tails.
-- **Layout grid:** Fixed `240px` left sidebar on desktop (collapsible drawer on mobile) + fluid main content area (`max-w-7xl mx-auto px-6 py-6`).
+- **UI font:** Self-hosted **Inter Variable** (`@fontsource-variable/inter`), `14px` (`text-sm`) base body/table size, `12px` metadata, `11px` badges.
+- **Monospace font (`font-mono`):** Self-hosted **JetBrains Mono Variable** (`@fontsource-variable/jetbrains-mono`) with `tabular-nums` (`tabular` utility) for KPIs, USD amounts, token counts, SHAs, branch names, job IDs, and sandbox logs.
+- **Accessibility:** Global `:focus-visible` ring, `prefers-reduced-motion` support, `aria-live="polite"` on live activity timelines/logs, and Radix primitives (`Dialog`, `AlertDialog`, `Popover`, `DropdownMenu`, `Switch`, `Tabs`, `Tooltip`).
+
+### Reusable UI Primitives (`portal/src/ui/`)
+`Button`, `LinkButton`, `Card` (`CardHeader`, `CardBody`, `CardFooter`, `DescriptionList`), `PageHeader` (`Breadcrumbs`), `Field`, `Input`, `SearchInput`, `Select`, `Textarea`, `Switch`, `Checkbox`, `SegmentedControl`, `Tabs`, `Dialog`, `Sheet`, `ConfirmProvider` (`useConfirm` with optional `typeToConfirm`), `Banner`, `Skeleton` (`SkeletonStatGrid`, `SkeletonCard`, `PageSkeleton`, `TopProgress`), `EmptyState`, `Badge` / `StatusBadge` (humanized labels + icons), `Timestamp`, `DataTable` (sticky header, sortable columns, row navigation), `QueryError`, `Pagination`, `Tooltip`, and `ErrorBoundary`.
 
 ---
 
-## 2. Authentication & Tenancy Flows
+## 2. Authentication, Session Security & RBAC
 
-Two sign-in modes are supported so both multi-tenant GitHub OAuth deployments and local `make up` setups work seamlessly:
+Two sign-in modes are supported alongside enterprise session controls:
 
-1. **GitHub OAuth Sign-In** (enabled when `HARNESS_GITHUB_OAUTH_CLIENT_ID` and `HARNESS_GITHUB_OAUTH_CLIENT_SECRET` are set):
-   - User clicks **Sign in with GitHub** → `GET /auth/github/login` sets an `HttpOnly` CSRF `harness_oauth_state` cookie and redirects to GitHub's OAuth authorize endpoint.
-   - Callback `GET /auth/github/callback` exchanges the code, queries `/user` and `/user/installations`, checks organization admin membership (`/user/memberships/orgs/{org}`) or repository admin permissions, stores an encrypted session in `portal_sessions`, and sets the `HttpOnly; SameSite=Lax` `harness_session` cookie.
-   - **RBAC:** GitHub users may only view and mutate installations where they are an owner/admin (`403 Forbidden` otherwise).
-2. **Local Operator Token Sign-In** (always available when `HARNESS_ADMIN_TOKEN` is configured):
-   - User enters `HARNESS_ADMIN_TOKEN` on the sign-in screen → `POST /auth/operator` verifies the token in constant time and issues an operator `harness_session` cookie (`is_operator = true`) with access to all installations.
-3. **Post-Install GitHub App Redirect:**
-   - GitHub App installation redirects to `GET /auth/github/install-callback?installation_id=...&setup_action=...`, refreshes the user's installation list when signed in via GitHub, and redirects to `/onboarding?installation_id=...&setup_action=...` with a confirmation banner.
+1. **GitHub OAuth Sign-In** (when `HARNESS_GITHUB_OAUTH_CLIENT_ID` and `HARNESS_GITHUB_OAUTH_CLIENT_SECRET` are set):
+   - Primary CTA on the split-screen Sign-In view (`GET /auth/github/login`).
+   - Exchanges code, queries `/user` and `/user/installations`, checks org/repo admin permissions, and stores an encrypted session in `portal_sessions` with `HttpOnly; SameSite=Lax` cookie.
+2. **Local Operator Token Sign-In** (when `HARNESS_ADMIN_TOKEN` is configured):
+   - Tucked behind "Use operator token" disclosure when OAuth is also enabled; `POST /auth/operator` issues an operator session (`is_operator = true`).
+3. **401 Handling & Session Guard:**
+   - Any non-`/auth/` API `401` triggers the global `onUnauthorized` handler, preserving the current URL in `sessionStorage` and showing the Sign-In view with a "Your session expired" banner.
+   - `SessionGuard` warns 5 minutes before `session_expires_at`.
+   - `POST /auth/logout-all` revokes all active sessions for the signed-in user.
+4. **Per-Installation RBAC (`installation_members`):**
+   - Roles: `viewer` (read-only), `labeller` (read + label shadow findings), `admin` (full control).
+   - GitHub org/repo admins and operators automatically receive `admin` access.
+   - Backend endpoints enforce `ScopedViewer`, `ScopedLabeller`, and `ScopedAdmin`; UI controls display disabled tooltips explaining required role.
 
 ---
 
 ## 3. Information Architecture & Screens
 
 ### Persistent Shell (`Layout`)
-- **Left Sidebar (`240px`):**
-  - Brand mark (`pg-swe-harness` + active mode badge).
-  - **Installation Switcher:** Dropdown listing accessible installations (`account_login`, review mode pill, status) plus a **+ Install GitHub App** link (when `HARNESS_GITHUB_APP_SLUG` is configured) and **Refresh** button.
-  - **Navigation Links:**
-    - `Dashboard` (`/`)
-    - `Live Runs` (`/tasks`) — shows live running sandbox count badge
-    - `Onboarding & Settings` (`/onboarding`)
-    - `Shadow Reviews` (`/shadow`) — shows unlabeled finding count when in shadow mode
-    - `Wiki Governance` (`/wiki`)
-  - **Footer:** Signed-in user login/avatar, role badge (`Operator` or `GitHub Admin`), and **Sign out** button.
+- **Collapsible Sidebar (`256px` / `64px` rail on desktop, slide-over drawer on mobile):**
+  - `BrandMark` (`AgentHarness` or `VITE_BRAND_NAME`).
+  - `InstallationSwitcher`: searchable Radix `Popover` combobox showing org avatar/initials, review-mode badge, spend/ceiling mini progress bar, role badge, Sync button, and `+ Install GitHub App`.
+  - Navigation links: `Dashboard` (`/`), `Live Runs` (`/tasks`), `PR Reviews` (`/reviews`), `Shadow Reviews` (`/shadow`), `Wiki Governance` (`/wiki`), `Setup Wizard` (`/onboarding`), `Settings` (`/settings`).
+  - Footer: version & commit SHA.
+- **Top Header Bar:** Mobile menu trigger, `⌘K` / `Ctrl+K` `CommandPalette` (jump to page, switch org, jump to `#task-id`, change theme/density), active role badge, and user menu (`avatar_url`, theme selector, density toggle, session expiry, Sign out, Sign out all sessions).
 
 ### Screen 1: Dashboard (`/` — `DashboardPage`)
-- **Top KPI Row (4 cards):**
-  1. **Monthly Spend vs Ceiling:** `$spent / $ceiling` with segmented progress bar (emerald `<75%`, amber `75–95%`, rose `>=95%`), over-ceiling badge.
-  2. **Cost Efficiency:** Average cost per task and average cost per review (`USD`).
-  3. **Prompt-Cache Hit Rate:** Percentage of input tokens served from cache (`cached / total_input`), plus total LLM call count.
-  4. **Sandboxes & Queue:** Active sandboxes (`starting`/`running`), pending jobs, and dead jobs count.
-- **Token Breakdown Panel (`TokenBreakdownBar`):**
-  - Visual stacked bar + numeric table breaking down **Uncached Input**, **Cached Input**, **Visible Output**, **Thinking Output**, and **Embedding Tokens** across task runs and monthly usage.
-- **Repositories & Code Index (`repo_backfill`) Table:**
-  - Columns: Repository (`full_name`), Default Branch, Active state, Tasks Enabled badge, Index Status (`ready` / `backfilling` / `pending`), Indexed Files count, Model, and one-click **Re-index** action (`POST .../repositories/{repo_id}/reindex`).
-- **Queue Health & Dead Jobs Table:**
-  - Queue counts (`pending`, `running`, `done`, `dead`) and list of recent dead jobs showing `id`, `kind`, `attempts/max_attempts`, `last_error`, `finished_at`, and one-click **Retry** (`POST .../jobs/{job_id}/retry`).
+- URL-synced window (`24h`, `7d`, `30d`, `all`) and repo filters.
+- **Needs Attention Strip:** Active sandboxes, failed PR reviews, failed/exhausted tasks, and dead jobs.
+- **Top KPI Row (4 cards):** Monthly Spend vs Ceiling (with window delta), Cost per Task & PR, Prompt-Cache Hit Rate, Queue & Sandboxes.
+- **30-Day Spend Sparkline & Forecast:** Daily spend trend SVG + projected ceiling-hit callout.
+- **Token Breakdown (`TokenBreakdownBar`):** Compact token counts with exact-number tooltips.
+- **Repositories & Code Index (`DataTable`):** Search/filter, one-click Re-index / Re-index Pending, CSV export.
+- **Dead Jobs (`DataTable`):** Individual Retry, confirmed Retry All Dead, CSV export.
 
-### Screen 2: Live Runs & Activity Viewer (`/tasks` & `/tasks/:taskId`)
+### Screen 2: Live Runs & Task Detail (`/tasks` & `/tasks/:taskId`)
 - **Task List (`/tasks` — `TasksPage`):**
-  - Filter by status (`all`, `queued`, `running`, `awaiting_review`, `iterating`, `pr_merged`, `pr_closed`, `failed`, `cancelled`, `budget_exhausted`) and repository search.
-  - Table showing source key & link, title, status badge, current sandbox phase (`cloning`, `setup`, `running`, `verifying`, `reporting`), heartbeat age, iterations, spend USD, PR link, and inline **Stop** / **Retry** buttons.
-- **Task Detail & Live Stream (`/tasks/:taskId` — `TaskDetailPage`):**
-  - Connects via `EventSource` to `GET /api/portal/installations/{iid}/tasks/{taskId}/stream` with a live status pill (`Live SSE` / `Reconnecting` / `Terminal`).
-  - Header with issue/PR links, task status badge, and one-click **Stop** (`POST .../cancel`) or **Retry** (`POST .../retry`).
-  - **Run Tabs:** Switch between `iteration.attempt` runs (defaults to latest run).
-  - **Per-Run Budget & Token Breakdown:** Run USD vs `budget_usd` progress bar + exact breakdown of **Uncached Input**, **Cached Input**, **Visible Output**, **Thinking Tokens**, **LLM Calls**, and **Cache Hit Rate**.
-  - **Live Phase & Activity Timeline:** Chronological stream of `task_run_events` (`status`, `step`, `guardrails`, `error`) with phase pills, timestamps, and messages.
-  - **Live Log Tail & Verification Pane:** Monospace scrollable terminal showing `last_log_tail` (updated live from sandbox heartbeats) alongside verification test/lint outcomes and sanitized `summary_md`.
+  - Saved-view tabs (`All tasks`, `Running`, `Failed`, `Merged`), status filter, search, and CSV export.
+  - Auto-polls every 6s when any visible task is live and flashes rows whose status/phase updates.
+  - Inline confirmed **Stop** (`useConfirm`) and **Retry** actions.
+- **Task Detail (`/tasks/:taskId` — `TaskDetailPage`):**
+  - Sticky header with breadcrumbs, `StatusBadge`, `Live SSE` pill, confirmed **Stop Task**, and **Retry Task**.
+  - `DescriptionList` metadata card, 7-stage Execution Pipeline stepper, Run tabs, per-run budget & token breakdown.
+  - `aria-live="polite"` Activity Timeline with **Auto-follow** toggle.
+  - Sandbox Log Tail with ANSI stripping, line filter, Copy, and `.log` download.
 
-### Screen 3: Onboarding & Repo Settings (`/onboarding` — `OnboardingPage`)
-- **GitHub App Install Banner & CTA:**
-  - Displays post-install banner when redirected with `?installation_id=...&setup_action=...`.
-  - Prominent **Install GitHub App** button opening `https://github.com/apps/<slug>/installations/new` and **Refresh Installations** trigger.
-- **Repository Checklist & Per-Repo Model Tiering:**
-  - Table of installation repositories with:
-    - Toggle switch for **Tasks Enabled** (updates `task.enabled_repos` via `PATCH .../settings`).
-    - Expandable/inline **Per-Repo Overrides** drawer: `review_mode` (`shadow`/`live`), `review_model`, `summary_model`, `agent_runner` (`gemini`/`claude-code`/`codex`), `agent_model`, `agent_max_turns`, `thinking_budget`, `max_usd_per_run`, and **Clear Repo Overrides**.
-- **Installation Defaults Form:**
-  - Review Mode (`shadow` vs `live`), Review Model, Summary Model, Coding Runner, Coding Model, Max Turns, Thinking Budget, Max USD per Run, Monthly Spend Ceiling USD, Max Iterations, Autofix Min Severity, Autofix CI toggle.
-  - Saved via `PATCH /api/portal/installations/{iid}/settings` so partial changes never erase other fields.
-- **BYOK Provider Keys Panel:**
-  - Separate cards for **Anthropic**, **Google Gemini**, and **OpenAI** showing `Configured (••••abcd)` or `Not configured`, last updated actor/timestamp, input to save/rotate key (`PUT .../secrets/{provider}`), and **Remove** (`DELETE .../secrets/{provider}`). Plaintext keys are encrypted at rest with AES-256-GCM and never returned by the API.
+### Screen 3: Setup Wizard (`/onboarding` — `OnboardingPage`)
+- 3-step guided wizard: **1. Connect GitHub** → **2. Select Repositories** (task enablement switches) → **3. Models & Spend Cap** (validated inputs) → Completion summary with links to Dashboard, BYOK Keys, and Members.
 
-### Screen 4: Shadow Reviews (`/shadow` — `ShadowReviewsPage`)
-- **Readiness Verdict Banner:**
-  - Shows overall status (`Ready for Live` vs `Not Ready`), target vs actual metrics (`days >= shadow_min_days`, `labeled >= shadow_min_labeled`, `precision >= shadow_precision_target`), explicit blocker bullets, and a **Promote to Live** button (`POST .../reviews/promote-live`).
-- **Config Summary Table:** Breakdown by `(prompt_version, model)` with reviews count, findings/review, label coverage, precision, cost/review, and `by_category` pills.
-- **Shadow Findings Workbench:**
-  - Toggle **Unlabeled only** filter.
-  - Each review groups its findings showing file, line range, severity badge, category, title, body, and one-click **`Valid`**, **`Invalid`**, **`Nit`** buttons + optional note (`PUT .../reviews/{review_id}/findings/{finding_id}/label`), updating precision & counts immediately.
+### Screen 4: Tabbed Settings (`/settings?tab=...` — `SettingsPage`)
+- **General & Models:** Inline-validated defaults form (checks min/max ceiling against `spend_max_ceiling_usd`, prevents blank-to-`$0` ceiling saves, disables Save until dirty & valid, warns on unsaved changes when switching tabs).
+- **Repositories:** Searchable `DataTable` with task `Switch` and a Radix `Sheet` for per-repo overrides showing inherited values as placeholders and a "Clear overrides" button.
+- **API Keys (BYOK):** Anthropic, Gemini, OpenAI cards with AES-256-GCM status and `typeToConfirm` removal dialog.
+- **Members & Roles:** Manage `viewer`, `labeller`, and `admin` members (`GET/PUT/DELETE .../members`) + Enterprise SSO (SAML/OIDC) roadmap card.
+- **Audit Log:** Persistent `audit_events` `DataTable` with actor/path search, HTTP method filter, `Pagination`, and CSV/JSON export.
 
-### Screen 5: Wiki Governance (`/wiki` — `WikiRulesPage`)
-- **Tabs:** `Team Rules` and `Conflicts & Promotions`.
-- **Team Rules Tab:**
-  - Filter by status (`active`, `deprecated`, `superseded`, `all`), scope (`All`, `Org-wide`, or specific repo), and `Flagged only`.
-  - **Seed Manual Rule** form (`installation_id`, optional `repo_id`, `topic_category`, `rule_description` <= 280 chars) calling `POST .../wiki/rules`.
-  - Rule cards/rows showing scope badge (`Org` or `owner/repo`), `source_type`, `topic_category`, confidence bar, reinforcement count, `injected` status badge, and one-click **Promote to Org** (`PATCH` `promote` for repo rules) or **Deprecate** (`PATCH` `deprecate`).
-- **Candidates Tab:**
-  - **Conflict Candidates:** Open repo rules contradicting an org rule with one-click **Dismiss** (`POST .../wiki/candidates/{id}/dismiss`).
-  - **Promotion Candidates:** Equivalent rules seen across 2+ repositories with one-click **Promote to Org**.
+### Screen 5: PR Reviews, Shadow Reviews & Wiki Governance (`/reviews`, `/shadow`, `/wiki`)
+- **`ReviewsPage`:** URL-synced filters, expandable findings, CSV export, Rerun Review with toast feedback.
+- **`ShadowReviewsPage`:** Optimistic `Valid` / `Invalid` / `Nit` finding labeling (`labeller`+), readiness table, and `typeToConfirm` **Promote to Live** (`admin`).
+- **`WikiRulesPage`:** URL-synced filters, `Team Rules` & `Conflicts & Promotions` tabs, Seed Manual Rule form (`280`-char counter), confirmed Deprecate & Dismiss actions, and CSV export.
 
 ---
 
@@ -122,12 +98,8 @@ Two sign-in modes are supported so both multi-tenant GitHub OAuth deployments an
 
 | Area | Route | Auth / RBAC |
 |---|---|---|
-| Auth | `POST /auth/operator`, `GET /auth/github/login`, `GET /auth/github/callback`, `GET /auth/github/install-callback`, `POST /auth/refresh-installations`, `POST /auth/logout`, `GET /auth/me` | Public login/callback endpoints; `/auth/me` returns session state |
-| Config | `GET /api/portal/config` | Public-safe model/runner/OAuth metadata |
-| Installations | `GET /api/portal/installations` | Authenticated (`is_operator` sees all; GitHub user sees `installation_ids`) |
-| Overview & Settings | `GET .../overview`, `GET/PUT/PATCH .../settings` | `require_installation_access` |
-| BYOK Secrets | `GET .../secrets`, `PUT/DELETE .../secrets/{provider}` | `require_installation_access` (audited) |
-| Repos & Jobs | `POST .../repositories/{repo_id}/reindex`, `GET .../jobs`, `POST .../jobs/{job_id}/retry` | `require_installation_access` (audited) |
-| Live Tasks | `GET .../tasks`, `GET .../tasks/{task_id}`, `GET .../tasks/{task_id}/stream`, `POST .../tasks/{task_id}/cancel`, `POST .../tasks/{task_id}/retry` | `require_installation_access` (audited) |
-| Wiki | `GET/POST .../wiki/rules`, `PATCH .../wiki/rules/{rule_id}`, `GET .../wiki/candidates`, `POST .../wiki/candidates/{id}/dismiss` | `require_installation_access` (audited) |
-| Shadow Reviews | `GET .../reviews/shadow`, `PUT .../reviews/{review_id}/findings/{finding_id}/label`, `GET .../reviews/shadow/report`, `POST .../reviews/promote-live` | `require_installation_access` (audited) |
+| Auth | `POST /auth/operator`, `GET /auth/github/login`, `GET /auth/github/callback`, `GET /auth/github/install-callback`, `POST /auth/refresh-installations`, `POST /auth/logout`, `POST /auth/logout-all`, `GET /auth/me` | Public login/callback endpoints; `/auth/logout-all` requires `PortalUser` |
+| Config & Installations | `GET /api/portal/config`, `GET /api/portal/installations` | Public-safe config; installations filtered by admin/member scope + `role` |
+| Read Endpoints | `GET .../overview`, `GET .../settings`, `GET .../secrets`, `GET .../jobs`, `GET .../tasks`, `GET .../tasks/{id}`, `GET .../tasks/{id}/stream`, `GET .../wiki/rules`, `GET .../wiki/candidates`, `GET .../reviews`, `GET .../reviews/shadow`, `GET .../reviews/shadow/report`, `GET .../audit`, `GET .../members` | `ScopedViewer` (`viewer`+) |
+| Shadow Labelling | `PUT .../reviews/{review_id}/findings/{finding_id}/label` | `ScopedLabeller` (`labeller`+, audited) |
+| Mutations | `PUT/PATCH .../settings`, `PUT/DELETE .../secrets/{provider}`, `POST .../repositories/...`, `POST .../jobs/...`, `POST .../tasks/{id}/cancel\|retry`, `POST/PATCH .../wiki/...`, `POST .../reviews/rerun\|promote-live`, `PUT/DELETE .../members/{github_login}` | `ScopedAdmin` (`admin`, audited to logs & `audit_events`) |
