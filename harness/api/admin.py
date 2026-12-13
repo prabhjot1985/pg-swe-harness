@@ -76,6 +76,13 @@ async def status(request: Request, op: Op) -> dict:
         repos = await (await conn.execute(
             "SELECT installation_id, id, full_name, is_active, embedding_status"
             " FROM repositories ORDER BY installation_id, full_name")).fetchall()
+        emb_counts = {
+            (r["installation_id"], r["repo_id"]): int(r["n"])
+            for r in await (await conn.execute(
+                "SELECT installation_id, repo_id, count(*) AS n"
+                " FROM agent_code_embeddings GROUP BY installation_id, repo_id"
+            )).fetchall()
+        }
 
     out = []
     for i in installs:
@@ -92,7 +99,8 @@ async def status(request: Request, op: Op) -> dict:
             "spend": {"month": month, "spend_usd": i["spend_usd"], "ceiling_usd": ceiling},
             "repositories": [
                 {"id": r["id"], "full_name": r["full_name"], "is_active": r["is_active"],
-                 "embedding_status": r["embedding_status"]}
+                 "embedding_status": r["embedding_status"],
+                 "embeddings_count": emb_counts.get((iid, r["id"]), 0)}
                 for r in repos if r["installation_id"] == iid
             ],
         })
@@ -188,11 +196,66 @@ async def retry_job_in_db(conn, job_id: int, *, installation_id: int | None = No
             raise HTTPException(409, f"pending job {other['id']} already holds the key")
     await conn.execute(
         "UPDATE jobs SET status = 'pending', attempts = 0, run_at = now(),"
-        " lock_token = NULL, locked_at = NULL, locked_by = NULL, finished_at = NULL"
-        " WHERE id = %s",
+        " lock_token = NULL, locked_at = NULL, locked_by = NULL,"
+        " last_error = NULL, finished_at = NULL WHERE id = %s",
         (job_id,),
     )
     return job
+
+
+@router.post("/jobs/retry-dead")
+async def retry_dead_jobs(
+    request: Request,
+    op: Op,
+    installation_id: int | None = None,
+    kind: str | None = None,
+    repo_id: int | None = None,
+) -> dict:
+    clauses: list[str] = ["status = 'dead'"]
+    params: list = []
+    if installation_id is not None:
+        clauses.append("installation_id = %s")
+        params.append(installation_id)
+    if kind is not None:
+        clauses.append("kind = %s")
+        params.append(kind)
+    if repo_id is not None:
+        clauses.append("payload->>'repo_id' = %s")
+        params.append(str(repo_id))
+    where_sql = " AND ".join(clauses)
+    retried_ids: list[int] = []
+    async with _pool(request).connection() as conn, conn.transaction():
+        rows = await (
+            await conn.execute(
+                f"SELECT id, installation_id, serial_key FROM jobs"
+                f" WHERE {where_sql} ORDER BY id FOR UPDATE",
+                params,
+            )
+        ).fetchall()
+        pending_keys: set[tuple[int, str]] = set()
+        if any(r["serial_key"] for r in rows):
+            cur = await conn.execute(
+                "SELECT installation_id, serial_key FROM jobs"
+                " WHERE status = 'pending' AND serial_key IS NOT NULL"
+            )
+            pending_keys = {(r["installation_id"], r["serial_key"]) for r in await cur.fetchall()}
+        for r in rows:
+            skey = r["serial_key"]
+            if skey is not None:
+                key = (r["installation_id"], skey)
+                if key in pending_keys:
+                    continue
+                pending_keys.add(key)
+            await conn.execute(
+                "UPDATE jobs SET status = 'pending', attempts = 0, run_at = now(),"
+                " lock_token = NULL, locked_at = NULL, locked_by = NULL,"
+                " last_error = NULL, finished_at = NULL WHERE id = %s",
+                (r["id"],),
+            )
+            retried_ids.append(r["id"])
+    audit("job.retry_dead", actor=op.actor, installation_id=installation_id,
+          request_id=op.request_id, kind=kind, repo_id=repo_id, retried=len(retried_ids))
+    return {"retried": len(retried_ids), "job_ids": retried_ids}
 
 
 @router.post("/jobs/{job_id}/retry")

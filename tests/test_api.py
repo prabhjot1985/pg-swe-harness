@@ -181,6 +181,7 @@ async def test_admin_api(client, conn, pool, settings):
     inst = status["installations"][0]
     assert inst["queue"] == {"pending": 1}
     assert inst["repositories"][0]["embedding_status"] == "pending"
+    assert inst["repositories"][0]["embeddings_count"] == 0
     assert Decimal(inst["spend"]["ceiling_usd"]) == Decimal("10")
 
     r = await client.put("/admin/installations/1/settings", headers=ADMIN,
@@ -204,3 +205,18 @@ async def test_admin_api(client, conn, pool, settings):
     assert r.json()["status"] == "pending"
     r = await client.post(f"/admin/jobs/{dead[0]['id']}/retry", headers=ADMIN)
     assert r.status_code == 409
+
+    # Bulk retry dead repo_backfill jobs skips duplicates sharing the same serial_key.
+    await conn.execute(
+        "INSERT INTO jobs (installation_id, kind, priority, serial_key, payload, status,"
+        " last_error) VALUES (1, 'repo_backfill', 1, 'code:100', '{\"repo_id\": 100}',"
+        " 'dead', 'err1'), (1, 'repo_backfill', 1, 'code:200', '{\"repo_id\": 200}',"
+        " 'dead', 'err2')"
+    )
+    await conn.commit()
+    bulk = await client.post("/admin/jobs/retry-dead?kind=repo_backfill", headers=ADMIN)
+    assert bulk.status_code == 200
+    assert bulk.json()["retried"] == 1
+    assert len(bulk.json()["job_ids"]) == 1
+    still_dead = (await client.get("/admin/jobs?status=dead", headers=ADMIN)).json()["jobs"]
+    assert len(still_dead) == 1 and still_dead[0]["serial_key"] == "code:100"

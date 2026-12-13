@@ -33,11 +33,13 @@ HARNESS_SPEND_DEFAULT_CEILING_USD=10
 # Provider choice: 'gemini', 'openai', or 'anthropic'
 HARNESS_LLM_PROVIDER=gemini
 GEMINI_API_KEY=<your-gemini-key>
-# Optional overrides (e.g. Gemini 4 Neon / Hydrogen, or OpenAI Codex):
+# Optional overrides (split coding runner vs frontier review):
 HARNESS_AGENT_RUNNER=gemini
-HARNESS_AGENT_MODEL=gemini-4-neon
+HARNESS_AGENT_MODEL=gemini-4-hydrogen
 HARNESS_REVIEW_MODEL=gemini-4-neon
-HARNESS_SUMMARY_MODEL=gemini-4-hydrogen
+HARNESS_SUMMARY_MODEL=gemini-3.5-flash-lite
+# Optional partial pricing calibration (merges onto defaults):
+# HARNESS_PRICING={"gemini-4-neon":{"input":3.00,"cached_input":0.15,"output":15.00}}
 # Or for OpenAI Codex:
 # HARNESS_LLM_PROVIDER=openai
 # OPENAI_API_KEY=<your-openai-key>
@@ -88,7 +90,32 @@ Two distinct roles exist: the **operator** sets up the GitHub App and harness on
      -d '{"review": {"mode": "live"}, "task": {"enabled_repos": ["owner/repo"], "max_usd_per_run": 5}}' \
      http://localhost:8080/admin/installations/<installation_id>/settings
    ```
+   To retry dead `repo_backfill` jobs (e.g. after fixing credentials) so `GEMINI.md` / `CLAUDE.md` include `Related files` hints:
+   ```sh
+   curl -X POST -H "Authorization: Bearer $HARNESS_ADMIN_TOKEN" \
+     "http://localhost:8080/admin/jobs/retry-dead?kind=repo_backfill"
+   ```
 4. **Assign & watch tasks:** label an issue `agent:ready`, comment `/agent`, or move an issue to **`Agent Ready`** in GitHub Projects v2. Watch progress via GitHub comments, `make logs S=worker`, `docker logs -f harness-run-<run_id>`, or `GET /admin/tasks/<task_id>?installation_id=<id>`.
+
+## Repo `.agentharness/config.yml`
+
+Target repositories can add `.agentharness/config.yml` with quiet, scoped `test_commands` and `lint_commands` so verification output stays concise and low-token:
+
+```yaml
+# Rust example
+test_commands:
+  - cargo test --quiet
+lint_commands:
+  - cargo clippy --quiet --all-targets -- -D warnings
+```
+
+```yaml
+# Python example
+test_commands:
+  - python -m pytest -q
+lint_commands:
+  - ruff check .
+```
 
 ## Make targets
 

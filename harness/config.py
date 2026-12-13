@@ -26,8 +26,50 @@ class ModelPrice(BaseModel):
     embedding: Decimal = Decimal("0")
 
 
+def default_pricing() -> dict[str, ModelPrice]:
+    """Published per-1M-token USD pricing for built-in models (spec.md §8.1)."""
+    return {
+        "claude-opus-5-5": ModelPrice(input=Decimal("4"), cached_input=Decimal("0.20"),
+                                      output=Decimal("20")),
+        "claude-sonnet-5-5": ModelPrice(input=Decimal("2"), cached_input=Decimal("0.10"),
+                                        output=Decimal("10")),
+        "claude-haiku-5-5": ModelPrice(input=Decimal("0.10"), cached_input=Decimal("0.01"),
+                                       output=Decimal("0.50")),
+        "text-embedding-3-small": ModelPrice(embedding=Decimal("0.02")),
+        "gemini-2.5-pro": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
+                                     output=Decimal("10.00")),
+        "gemini-2.5-flash": ModelPrice(input=Decimal("0.30"), cached_input=Decimal("0.03"),
+                                       output=Decimal("2.50")),
+        "gemini-3.5-flash-lite": ModelPrice(input=Decimal("0.30"), cached_input=Decimal("0.03"),
+                                            output=Decimal("2.50")),
+        "gemini-3.8-flash": ModelPrice(input=Decimal("0.75"), cached_input=Decimal("0.075"),
+                                       output=Decimal("3.75")),
+        "gemini-4-neon": ModelPrice(input=Decimal("3.00"), cached_input=Decimal("0.15"),
+                                    output=Decimal("15.00")),
+        "gemini-4-hydrogen": ModelPrice(input=Decimal("1.50"), cached_input=Decimal("0.075"),
+                                        output=Decimal("7.50")),
+        "gemini-embedding-001": ModelPrice(embedding=Decimal("0.15")),
+        "gpt-5.3-codex": ModelPrice(input=Decimal("1.75"), cached_input=Decimal("0.175"),
+                                    output=Decimal("14.00")),
+        "gpt-5.2-codex": ModelPrice(input=Decimal("1.75"), cached_input=Decimal("0.175"),
+                                    output=Decimal("14.00")),
+        "gpt-5.1-codex": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
+                                    output=Decimal("10.00")),
+        "gpt-5.1-codex-max": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
+                                        output=Decimal("10.00")),
+        "gpt-5.1-codex-mini": ModelPrice(input=Decimal("0.25"), cached_input=Decimal("0.025"),
+                                         output=Decimal("2.00")),
+        "gpt-5-codex": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
+                                  output=Decimal("10.00")),
+        "codex-mini-latest": ModelPrice(input=Decimal("1.50"), cached_input=Decimal("0.375"),
+                                        output=Decimal("6.00")),
+    }
+
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="HARNESS_", env_nested_delimiter="__")
+    model_config = SettingsConfigDict(
+        env_prefix="HARNESS_", env_nested_delimiter="__", env_ignore_empty=True
+    )
 
     database_url: str = "postgresql://harness:harness@localhost:5432/harness"
 
@@ -124,36 +166,7 @@ class Settings(BaseSettings):
     # override them with HARNESS_PRICING (JSON) and must keep them current.
     spend_default_ceiling_usd: Decimal = Decimal("100")
     spend_max_ceiling_usd: Decimal = Decimal("1000")
-    pricing: dict[str, ModelPrice] = Field(default_factory=lambda: {
-        "claude-opus-5-5": ModelPrice(input=Decimal("4"), cached_input=Decimal("0.20"),
-                                      output=Decimal("20")),
-        "claude-haiku-5-5": ModelPrice(input=Decimal("0.10"), cached_input=Decimal("0.01"),
-                                       output=Decimal("0.50")),
-        "text-embedding-3-small": ModelPrice(embedding=Decimal("0.02")),
-        "gemini-2.5-pro": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
-                                     output=Decimal("10.00")),
-        "gemini-2.5-flash": ModelPrice(input=Decimal("0.30"), cached_input=Decimal("0.03"),
-                                       output=Decimal("2.50")),
-        "gemini-4-neon": ModelPrice(input=Decimal("3.00"), cached_input=Decimal("0.15"),
-                                    output=Decimal("15.00")),
-        "gemini-4-hydrogen": ModelPrice(input=Decimal("1.50"), cached_input=Decimal("0.075"),
-                                        output=Decimal("7.50")),
-        "gemini-embedding-001": ModelPrice(embedding=Decimal("0.15")),
-        "gpt-5.3-codex": ModelPrice(input=Decimal("1.75"), cached_input=Decimal("0.175"),
-                                    output=Decimal("14.00")),
-        "gpt-5.2-codex": ModelPrice(input=Decimal("1.75"), cached_input=Decimal("0.175"),
-                                    output=Decimal("14.00")),
-        "gpt-5.1-codex": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
-                                    output=Decimal("10.00")),
-        "gpt-5.1-codex-max": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
-                                        output=Decimal("10.00")),
-        "gpt-5.1-codex-mini": ModelPrice(input=Decimal("0.25"), cached_input=Decimal("0.025"),
-                                         output=Decimal("2.00")),
-        "gpt-5-codex": ModelPrice(input=Decimal("1.25"), cached_input=Decimal("0.125"),
-                                  output=Decimal("10.00")),
-        "codex-mini-latest": ModelPrice(input=Decimal("1.50"), cached_input=Decimal("0.375"),
-                                        output=Decimal("6.00")),
-    })
+    pricing: dict[str, ModelPrice] = Field(default_factory=default_pricing)
 
     # Evals (spec.md §11).
     eval_f1_tolerance: float = 0.02
@@ -171,7 +184,7 @@ class Settings(BaseSettings):
     agent_runner_allowlist: list[str] = Field(
         default_factory=lambda: ["claude-code", "codex", "gemini"]
     )
-    agent_model: str = "claude-opus-5-5"
+    agent_model: str = "claude-sonnet-5-5"
     agent_model_allowlist: list[str] = Field(default_factory=list)  # empty: any priced model
     agent_max_turns: int = 200
     agent_thinking_budget: int | None = None
@@ -262,12 +275,15 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _apply_provider_defaults(self) -> Settings:
+        if "pricing" in self.model_fields_set:
+            # Partial HARNESS_PRICING overrides calibrate listed models without dropping defaults.
+            self.pricing = {**default_pricing(), **self.pricing}
         if self.llm_provider == "gemini":
             defaults = {
-                "review_model": "gemini-2.5-pro",
-                "summary_model": "gemini-2.5-flash",
+                "review_model": "gemini-4-neon",
+                "summary_model": "gemini-3.5-flash-lite",
                 "agent_runner": "gemini",
-                "agent_model": "gemini-2.5-pro",
+                "agent_model": "gemini-4-hydrogen",
                 "embedding_model": "gemini-embedding-001",
             }
             for field_name, value in defaults.items():
@@ -278,7 +294,7 @@ class Settings(BaseSettings):
                 "review_model": "gpt-5.3-codex",
                 "summary_model": "gpt-5.1-codex-mini",
                 "agent_runner": "codex",
-                "agent_model": "gpt-5.3-codex",
+                "agent_model": "gpt-5.1-codex-mini",
                 "embedding_model": "text-embedding-3-small",
             }
             for field_name, value in defaults.items():

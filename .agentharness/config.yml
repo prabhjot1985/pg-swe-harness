@@ -1,0 +1,4 @@
+test_commands:
+  - python -m pytest -q
+lint_commands:
+  - ruff check harness tests

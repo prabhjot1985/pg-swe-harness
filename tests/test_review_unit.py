@@ -315,22 +315,24 @@ async def test_anthropic_chat_request_and_usage():
 
 def test_settings_gemini_preset_and_overrides(monkeypatch):
     s = Settings(llm_provider="gemini")
-    assert s.review_model == "gemini-2.5-pro"
-    assert s.summary_model == "gemini-2.5-flash"
+    assert s.review_model == "gemini-4-neon"
+    assert s.summary_model == "gemini-3.5-flash-lite"
     assert s.agent_runner == "gemini"
-    assert s.agent_model == "gemini-2.5-pro"
+    assert s.agent_model == "gemini-4-hydrogen"
     assert s.embedding_model == "gemini-embedding-001"
     assert s.effective_embedding_provider == "gemini"
+    assert "gemini-3.5-flash-lite" in s.pricing
+    assert "gemini-3.8-flash" in s.pricing
 
     custom = Settings(
         llm_provider="gemini",
-        review_model="gemini-4-neon",
+        review_model="gemini-3.8-flash",
         summary_model="gemini-4-hydrogen",
         agent_runner="claude-code",
         agent_model="gemini-4-neon",
         embedding_provider="openai",
     )
-    assert custom.review_model == "gemini-4-neon"
+    assert custom.review_model == "gemini-3.8-flash"
     assert custom.summary_model == "gemini-4-hydrogen"
     assert custom.agent_runner == "claude-code"
     assert custom.agent_model == "gemini-4-neon"
@@ -343,10 +345,13 @@ def test_settings_gemini_preset_and_overrides(monkeypatch):
     monkeypatch.setenv("HARNESS_REVIEW_MODEL", "")
     monkeypatch.setenv("HARNESS_AGENT_MODEL", "")
     monkeypatch.setenv("HARNESS_AGENT_RUNNER", "")
+    monkeypatch.setenv("HARNESS_PRICING", "")
     from_env = Settings()
-    assert from_env.review_model == "gemini-2.5-pro"
-    assert from_env.agent_model == "gemini-2.5-pro"
+    assert from_env.review_model == "gemini-4-neon"
+    assert from_env.summary_model == "gemini-3.5-flash-lite"
+    assert from_env.agent_model == "gemini-4-hydrogen"
     assert from_env.agent_runner == "gemini"
+    assert "gemini-embedding-001" in from_env.pricing
 
 
 async def test_gemini_chat_request_usage_and_errors():
@@ -511,7 +516,7 @@ def test_settings_openai_preset_and_overrides(monkeypatch):
     assert s.review_model == "gpt-5.3-codex"
     assert s.summary_model == "gpt-5.1-codex-mini"
     assert s.agent_runner == "codex"
-    assert s.agent_model == "gpt-5.3-codex"
+    assert s.agent_model == "gpt-5.1-codex-mini"
     assert s.embedding_model == "text-embedding-3-small"
     assert s.effective_embedding_provider == "openai"
     for codex_model in (
@@ -541,7 +546,7 @@ def test_settings_openai_preset_and_overrides(monkeypatch):
     monkeypatch.setenv("HARNESS_AGENT_RUNNER", "")
     from_env = Settings()
     assert from_env.review_model == "gpt-5.3-codex"
-    assert from_env.agent_model == "gpt-5.3-codex"
+    assert from_env.agent_model == "gpt-5.1-codex-mini"
     assert from_env.agent_runner == "codex"
 
 
@@ -617,3 +622,23 @@ async def test_openai_chat_request_usage_and_errors():
         }]}).complete(req)
     with pytest.raises(LLMError, match="OPENAI_API_KEY"):
         await OpenAIChat(api_key="").complete(req)
+
+
+def test_settings_anthropic_split_and_partial_pricing_override(monkeypatch):
+    from decimal import Decimal
+
+    s = Settings()
+    assert s.review_model == "claude-opus-5-5"
+    assert s.agent_model == "claude-sonnet-5-5"
+    assert s.summary_model == "claude-haiku-5-5"
+    assert "claude-sonnet-5-5" in s.pricing
+
+    monkeypatch.setenv(
+        "HARNESS_PRICING",
+        '{"gemini-4-neon":{"input":3.3,"cached_input":0.165,"output":16.5}}',
+    )
+    calibrated = Settings()
+    assert calibrated.pricing["gemini-4-neon"].input == Decimal("3.3")
+    assert calibrated.pricing["gemini-4-neon"].output == Decimal("16.5")
+    assert "gemini-4-hydrogen" in calibrated.pricing
+    assert "gemini-embedding-001" in calibrated.pricing
