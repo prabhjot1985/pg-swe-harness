@@ -24,7 +24,7 @@ jobs:
 
       - name: Check for private key headers
         run: |
-          if git grep -nE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' -- ':!.github/workflows/ci.yml'; then
+          if git grep -nE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' -- ':!.github/workflows/ci.yml' ':!evals/cases/task/guardrails/commits_private_key.json'; then
             echo "ERROR: Private key material detected."
             exit 1
           fi
