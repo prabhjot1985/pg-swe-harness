@@ -1,5 +1,8 @@
 # pg-swe-harness
 
+[![CI](https://github.com/prabhjot1985/pg-swe-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/prabhjot1985/pg-swe-harness/actions/workflows/ci.yml)
+[![Build & Publish Docker Images](https://github.com/prabhjot1985/pg-swe-harness/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/prabhjot1985/pg-swe-harness/actions/workflows/docker-publish.yml)
+
 An open-source, self-hosted **autonomous software-engineering agent harness** built on **PostgreSQL + `pgvector`**. It picks up coding tasks from your issue tracker, works on them in isolated sandboxes, opens pull requests, reviews every PR with codebase and team context, and learns your team's conventions from merged work.
 
 You can run it on your own infrastructure. Ready-made Terraform stacks deploy it to **AWS** or **Oracle Cloud (OCI)** as an always-on service.
@@ -245,6 +248,16 @@ make eval-tasks       # task suites (calls models, needs the sandbox image)
 | **Oracle Cloud** | `deploy/terraform/oci/` | VCN with private subnets, **OCI Database with PostgreSQL** (pgvector), Container Instances (API, workers, per-task sandboxes), Load Balancer, egress proxy, LLM gateway, OCI Vault, OCIR, OCI Logging |
 
 Each stack has the same module structure (`network`, `database`, `control-plane`, `sandbox-runner`, `secrets`, `observability`). The main inputs are: GitHub App credentials, the LLM provider and key, `agent.runner`, sandbox size, and monthly spend ceilings.
+
+### Container Images (Docker Hub)
+
+| Image | Dockerfile | Purpose |
+|---|---|---|
+| `<dockerhub-user>/pg-swe-harness` | [`Dockerfile`](./Dockerfile) | Core control-plane image (`api`, `worker`, `migrate`, `gateway`, `egress-proxy`) |
+| `<dockerhub-user>/pg-swe-harness-portal` | [`portal/Dockerfile`](./portal/Dockerfile) | Tenant Portal web UI served via nginx |
+| `<dockerhub-user>/pg-swe-harness-sandbox` | [`deploy/sandbox/Dockerfile`](./deploy/sandbox/Dockerfile) | Ephemeral Task Orchestrator sandbox with toolchains and coding-agent CLIs |
+
+[`.github/workflows/docker-publish.yml`](./.github/workflows/docker-publish.yml) builds multi-arch (`linux/amd64`, `linux/arm64`) images and publishes them to Docker Hub on pushes to `main`, `v*` tags, and manual dispatch once `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets are configured in **Settings → Secrets and variables → Actions**.
 
 ---
 
